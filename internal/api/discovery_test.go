@@ -16,47 +16,6 @@ import (
 
 // Pure unit tests (no database).
 
-func TestParseEnrollCIDRsDefaults(t *testing.T) {
-	cidrs, err := parseEnrollCIDRs("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allow := []string{"127.0.0.1", "10.1.2.3", "172.16.9.9", "192.168.31.212", "100.100.12.70", "::1"}
-	for _, s := range allow {
-		ip := net.ParseIP(s)
-		ok := false
-		for _, c := range cidrs {
-			if c.Contains(ip) {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			t.Errorf("expected %s to be enrollable", s)
-		}
-	}
-	for _, s := range []string{"8.8.8.8", "1.1.1.1", "150.136.227.21"} {
-		ip := net.ParseIP(s)
-		for _, c := range cidrs {
-			if c.Contains(ip) {
-				t.Errorf("expected %s to be refused", s)
-			}
-		}
-	}
-}
-
-func TestParseEnrollCIDRsInvalid(t *testing.T) {
-	if _, err := parseEnrollCIDRs("nope"); err == nil {
-		t.Error("expected error for garbage CIDR")
-	}
-	if _, err := parseEnrollCIDRs("192.168.1.1"); err == nil {
-		t.Error("expected error for bare IP without mask")
-	}
-	if _, err := parseEnrollCIDRs("10.0.0.0/8, 192.168.0.0/16"); err != nil {
-		t.Error(err)
-	}
-}
-
 func TestClientIP(t *testing.T) {
 	cases := map[string]string{
 		"192.168.1.5:8080":  "192.168.1.5",
@@ -146,49 +105,21 @@ func TestIPLimiter(t *testing.T) {
 	}
 }
 
+func TestEnrollRequiresPairingCode(t *testing.T) {
+	s := testDiscoveryServer()
+	req := httptest.NewRequest("POST", "/api/v1/devices/enroll", strings.NewReader(`{"code":""}`))
+	req.RemoteAddr = "192.168.1.5:9999"
+	rec := httptest.NewRecorder()
+	s.handleEnrollDevice(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected pairing requirement, got %d", rec.Code)
+	}
+}
+
 func testDiscoveryServer() *Server {
-	cidrs, _ := parseEnrollCIDRs("")
 	return &Server{
-		logger:      slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
-		enrollCIDRs: cidrs,
+		logger:      slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		enrollLimit: newIPLimiter(10, time.Minute),
-	}
-}
-
-func TestEnrollSourceGate(t *testing.T) {
-	s := testDiscoveryServer()
-	for _, remote := range []string{"8.8.8.8:443", "150.136.227.21:8080", "[2001:db8::1]:80"} {
-		req := httptest.NewRequest("POST", "/api/v1/devices/enroll",
-			strings.NewReader(`{"device_name":"x","platform":"ios"}`))
-		req.RemoteAddr = remote
-		rec := httptest.NewRecorder()
-		s.handleEnrollDevice(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("%s: got %d, want 403", remote, rec.Code)
-		}
-	}
-}
-
-func TestEnrollValidation(t *testing.T) {
-	s := testDiscoveryServer()
-	cases := []struct {
-		name string
-		body string
-		want int
-	}{
-		{"empty name", `{"device_name":"","platform":"ios"}`, http.StatusBadRequest},
-		{"missing name", `{"platform":"ios"}`, http.StatusBadRequest},
-		{"missing platform", `{"device_name":"x"}`, http.StatusBadRequest},
-		{"bad json", `{"device_name":`, http.StatusBadRequest},
-	}
-	for _, c := range cases {
-		req := httptest.NewRequest("POST", "/api/v1/devices/enroll", strings.NewReader(c.body))
-		req.RemoteAddr = "192.168.1.5:9999"
-		rec := httptest.NewRecorder()
-		s.handleEnrollDevice(rec, req)
-		if rec.Code != c.want {
-			t.Errorf("%s: got %d, want %d", c.name, rec.Code, c.want)
-		}
 	}
 }
 
@@ -198,9 +129,14 @@ func TestEnrollValidation(t *testing.T) {
 // enrollDevice enrolls through the public endpoint like the companion app.
 func enrollDevice(t *testing.T, name string) (token, id string) {
 	t.Helper()
-	res, body := doJSON(t, "POST", "/api/v1/devices/enroll", "", map[string]any{
-		"device_name": name, "platform": "ios", "app_version": "1.0",
+	res, body := doJSON(t, "POST", "/api/v1/admin/pairing-codes", adminKey, map[string]any{
+		"name": name, "scopes": []string{"control"},
 	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create pairing code: %d %v", res.StatusCode, body)
+	}
+	req := map[string]any{"code": body["code"]}
+	res, body = doJSON(t, "POST", "/api/v1/devices/enroll", "", req)
 	if res.StatusCode != http.StatusCreated {
 		t.Fatalf("enroll: %d %v", res.StatusCode, body)
 	}
@@ -217,6 +153,10 @@ func enrollDevice(t *testing.T, name string) (token, id string) {
 	}
 	if _, ok := body["server_id"].(string); !ok {
 		t.Fatalf("enroll response missing server_id: %v", body)
+	}
+	reused, _ := doJSON(t, "POST", "/api/v1/devices/enroll", "", req)
+	if reused.StatusCode != http.StatusForbidden {
+		t.Fatalf("pairing code used twice: %d", reused.StatusCode)
 	}
 	return token, id
 }

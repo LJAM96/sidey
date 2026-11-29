@@ -90,7 +90,7 @@ transport-spike --udid <UDID> validate
 
 ### 3.1 VPS only topology bootstrap (D13)
 
-With no local host in the default VPS deployment, pairing is bootstrapped once from any machine the phone can be plugged into. Preferred path (VirtualHere):
+The [initial pairing guide](initial-pairing-options.md) covers WebUSB and Linux USB/IP for VPS deployments. For existing VirtualHere installations:
 
 1. Plug the phone into a machine running the VirtualHere server (or usbip); both machines must be on the tailnet. On the VPS, run the VirtualHere client so usbmuxd sees a virtual USB port.
 2. Pair through the agent as if the device were local:

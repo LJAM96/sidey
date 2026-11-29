@@ -46,7 +46,7 @@ private func rowsData(_ rows: [[String: Any]]) throws -> Data {
     private func refreshRow(result: String) -> TableResponse.Row {
         TableResponse.Row([
             "deployment_id": "dep-1", "device_name": "Phone", "udid": "u",
-            "profile_expiry_at": "2026-10-20T00:00:00Z",
+            "profile_expiry_at": Date.now.addingTimeInterval(172_800).ISO8601Format(),
             "next_refresh_due_at": "2026-10-18T00:00:00Z",
             "last_refresh_result": result, "last_refresh_error": "",
             "refresh_job_state": "", "app_name": "Apollo",

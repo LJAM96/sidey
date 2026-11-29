@@ -43,7 +43,7 @@ func TestMain(m *testing.M) {
 	p, err := storage.Open(ctx, databaseURL)
 	if err != nil {
 		fmt.Println("database unavailable:", err)
-		os.Exit(0)
+		os.Exit(1)
 	}
 	applyMigrations(ctx, p)
 
@@ -124,7 +124,7 @@ func applyMigrations(ctx context.Context, p *pgxpool.Pool) {
 func truncate(t *testing.T) {
 	t.Helper()
 	_, err := pool.Exec(context.Background(), `
-		TRUNCATE audit_events, jobs, deployments, installation_records,
+		TRUNCATE github_update_sources, companion_pairing_codes, audit_events, jobs, deployments, installation_records,
 			signed_artifacts, artifacts, certificates, devices,
 			agent_enrolment_tokens, agents, application_channels,
 			applications, apple_accounts, users CASCADE`)

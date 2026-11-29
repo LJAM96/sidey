@@ -1,6 +1,6 @@
 [Unit]
 Description=Sidey RemotePairing RSD tunnel to the iPhone (no-USB refresh path)
-Documentation=https://github.com/anomalyco/sidey-server
+Documentation=https://github.com/LJAM96/sidey
 # The device address is a tailnet IP, so the tunnel needs Tailscale up first.
 After=network-online.target tailscaled.service
 Wants=network-online.target tailscaled.service
@@ -9,20 +9,16 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# Requires root: the TCP tunnel creates a TUN device (/dev/net/tun).
-# --address is the phone's tailnet IP; --port 49152 is the RemotePairing
-# daemon port (not the legacy 62078 lockdown wifi listener).
-# The RPPairing record (created once over USB) must be visible to root;
-# pymobiledevice3 resolves its home dir as "~$SUDO_USER", so under systemd
-# it looks in /root/.pymobiledevice3.
-ExecStartPre=/bin/sh -c 'mkdir -p /root/.pymobiledevice3 && cp -n /home/ubuntu/.pymobiledevice3/remote_00008120-001E11211184C01E.plist /root/.pymobiledevice3/ 2>/dev/null || true'
-ExecStart=/opt/sidey/venv-pmd3/bin/python3 /home/ubuntu/git/sidey-server/scripts/wireless-tunnel.py --udid 00008120-001E11211184C01E --address 100.110.172.118 --port 49152 --endpoint-file /run/sidey/rsd-endpoint
+# Pair with USB before starting the service. The record must be readable
+# by the account that owns this tunnel.
+EnvironmentFile=/etc/sidey/device.env
+ExecStartPre=/usr/bin/rm -f /run/sidey/rsd-endpoint
+ExecStart=/opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/wireless-tunnel.py --udid ${SIDEY_DEVICE_UDID} --address ${SIDEY_DEVICE_IP} --port ${SIDEY_PAIRING_PORT} --endpoint-file /run/sidey/rsd-endpoint
+ExecStopPost=/usr/bin/rm -f /run/sidey/rsd-endpoint
 Restart=always
 # Keep retries gentle: the device throttles repeated failed pair-verifies
 # (recovers after a few minutes of quiet).
 RestartSec=60
-RuntimeDirectory=sidey
-RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target

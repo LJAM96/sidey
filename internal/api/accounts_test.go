@@ -8,6 +8,7 @@ import (
 )
 
 func TestUpdateAppleCredentials(t *testing.T) {
+	t.Setenv("SIDEY_SIGNER_CREDENTIAL_DIR", t.TempDir())
 	truncate(t)
 
 	// Missing fields rejected
@@ -20,9 +21,8 @@ func TestUpdateAppleCredentials(t *testing.T) {
 
 	// Valid creds accepted
 	res, body = doJSON(t, "POST", "/api/v1/admin/apple-accounts/credentials", adminKey, map[string]any{
-		"apple_id":        "test@example.com",
-		"apple_password":  "supersecret",
-		"two_factor_code": "123456",
+		"apple_id":       "test@example.com",
+		"apple_password": "supersecret",
 	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("update creds failed: %d %v", res.StatusCode, body)

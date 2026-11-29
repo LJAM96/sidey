@@ -342,7 +342,7 @@ final class DiscoveryService {
     }
 
     nonisolated static func fetchLegacyHealth(url: URL, session: URLSession) async -> Bool {
-        var req = URLRequest(
+        let req = URLRequest(
             url: url.appendingPathComponent("/healthz"),
             timeoutInterval: DiscoveryConstants.probeTimeout
         )

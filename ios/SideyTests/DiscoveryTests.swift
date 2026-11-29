@@ -133,20 +133,19 @@ private func txtData(_ dict: [String: Data]) -> Data {
         let session = stubSession { _ in
             stubResponse(["token": "tok-123", "device_id": "d-1"])
         }
-        let (token, deviceID) = try await APIClient.enroll(
-            baseURL: URL(string: "http://192.168.1.5:8080")!,
-            deviceName: "Test iPhone", appVersion: "1.0", session: session
+        let token = try await APIClient.enroll(
+            baseURL: URL(string: "https://sidey.example")!,
+            code: "pairing-code", session: session
         )
         #expect(token == "tok-123")
-        #expect(deviceID == "d-1")
     }
 
     @Test func enrollRefusedMaps() async {
         let session = stubSession { _ in stubResponse(["error": "denied"], status: 403) }
         do {
             _ = try await APIClient.enroll(
-                baseURL: URL(string: "http://192.168.1.5:8080")!,
-                deviceName: "x", appVersion: "1.0", session: session
+                baseURL: URL(string: "https://sidey.example")!,
+                code: "pairing-code", session: session
             )
             Issue.record("expected refusal")
         } catch APIError.http(let code, _) {
@@ -160,8 +159,8 @@ private func txtData(_ dict: [String: Data]) -> Data {
         let session = stubSession { _ in stubResponse(["error": "nope"], status: 404) }
         do {
             _ = try await APIClient.enroll(
-                baseURL: URL(string: "http://192.168.1.5:8080")!,
-                deviceName: "x", appVersion: "1.0", session: session
+                baseURL: URL(string: "https://sidey.example")!,
+                code: "pairing-code", session: session
             )
             Issue.record("expected 404")
         } catch APIError.http(let code, _) {
@@ -175,8 +174,8 @@ private func txtData(_ dict: [String: Data]) -> Data {
         let session = stubSession { _ in stubResponse(["unexpected": true]) }
         do {
             _ = try await APIClient.enroll(
-                baseURL: URL(string: "http://192.168.1.5:8080")!,
-                deviceName: "x", appVersion: "1.0", session: session
+                baseURL: URL(string: "https://sidey.example")!,
+                code: "pairing-code", session: session
             )
             Issue.record("expected decoding failure")
         } catch APIError.decoding {

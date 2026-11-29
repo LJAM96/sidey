@@ -24,7 +24,7 @@ Exact floors must be recorded in this file when Phase B transport results land.
 
 | Type | Status | Constraints |
 |---|---|---|
-| Free team | Primary target (D3) | Seven day profiles, three App IDs, limited device registrations. Planned App ID set: our own client application, LiveContainer, one custom application. Multiple accounts may be enrolled to extend capacity and provide signing fallback (D12). |
+| Free team | Primary target (D3) | Seven-day profiles, up to ten App IDs, three device registrations and three installed apps per device. Planned App ID set: our own client application, LiveContainer, one custom application. Multiple accounts may be enrolled to extend capacity and provide signing fallback (D12). |
 | Paid team | Secondary | Longer profiles; no fixed App ID limit relevant to the platform. |
 
 ## 4. Hosts

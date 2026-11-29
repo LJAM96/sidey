@@ -12,12 +12,4 @@ services:
 
   control-plane:
     ports:
-      - "8080:8080"
-
-  signing-worker:
-    ports:
-      - "8090:8090"
-
-  device-service:
-    ports:
-      - "8091:8091"
+      - "127.0.0.1:8080:8080"

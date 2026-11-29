@@ -54,24 +54,7 @@ fn fail(category: &str, message: &str) -> ! {
 }
 
 fn get_2fa_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
-    let code_file = env::var("SIGNONLY_2FA_CODE_FILE")
-        .unwrap_or_else(|_| "/tmp/opencode/2fa-code.txt".to_string());
-    let mut code = String::new();
-    for _ in 0..600 {
-        if let Ok(c) = std::fs::read_to_string(&code_file) {
-            let c = c.trim().to_string();
-            if !c.is_empty() {
-                let _ = std::fs::remove_file(&code_file);
-                code = c;
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-    }
-    if code.is_empty() {
-        let _ = std::io::stdin().read_line(&mut code);
-    }
-    TwoFactorCallbackResponse::SubmitCode(code.trim().to_string())
+    isideload::auth::sidey_prompt::request_code(params)
 }
 
 #[tokio::main]

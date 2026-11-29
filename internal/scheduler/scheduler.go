@@ -99,6 +99,7 @@ func (s *Service) dueDeployments(ctx context.Context) ([]dueDeployment, error) {
 		JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
 		JOIN apple_accounts acc ON acc.id = sa.account_id
 		WHERE d.agent_id IS NOT NULL
+		  AND (d.platform = 'tvos' OR d.last_connected_at >= now() - interval '3 minutes')
 		  AND COALESCE(dep.next_refresh_due_at, ir.provisioning_expiry_at - $1::interval) <= now()
 		  AND ir.provisioning_expiry_at IS NOT NULL
 		ORDER BY due_at`, s.lead.String())
@@ -220,15 +221,15 @@ func (s *Service) createRefreshJob(ctx context.Context, d dueDeployment) int {
 	expiryDay := d.ExpiryAt.UTC().Format("2006-01-02")
 	key := fmt.Sprintf("refresh:%s:%s:%s", d.ID, dueDay, expiryDay)
 	params, err := json.Marshal(map[string]any{
-		"deployment_id":              d.ID.String(),
-		"source_artifact_id":         d.SourceArtifactID,
+		"deployment_id":               d.ID.String(),
+		"source_artifact_id":          d.SourceArtifactID,
 		"previous_signed_artifact_id": d.SignedArtifactID,
-		"apple_account_id":           d.AccountID,
-		"apple_id":                   d.AppleID,
-		"udid":                       d.Udid,
-		"device_name":                d.DeviceName,
-		"expiry_at":                  d.ExpiryAt.UTC().Format(time.RFC3339),
-		"artifact_id":                d.SourceArtifactID,
+		"apple_account_id":            d.AccountID,
+		"apple_id":                    d.AppleID,
+		"udid":                        d.Udid,
+		"device_name":                 d.DeviceName,
+		"expiry_at":                   d.ExpiryAt.UTC().Format(time.RFC3339),
+		"artifact_id":                 d.SourceArtifactID,
 	})
 	if err != nil {
 		s.logger.Warn("refresh params marshal failed", "deployment", d.ID, "error", err)
@@ -293,6 +294,7 @@ func (s *Service) expiryGuard(ctx context.Context) (int, error) {
 		JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
 		JOIN apple_accounts acc ON acc.id = sa.account_id
 		WHERE d.agent_id IS NOT NULL
+		  AND (d.platform = 'tvos' OR d.last_connected_at >= now() - interval '3 minutes')
 		  AND ir.provisioning_expiry_at IS NOT NULL
 		  AND ir.provisioning_expiry_at <= now() + $1::interval
 		  AND COALESCE(dep.last_refresh_result, '') <> 'attention'
@@ -321,15 +323,15 @@ func (s *Service) expiryGuard(ctx context.Context) (int, error) {
 		expiryDay := d.ExpiryAt.UTC().Format("2006-01-02")
 		key := fmt.Sprintf("refresh-guard:%s:%s", d.ID, expiryDay)
 		params, err := json.Marshal(map[string]any{
-			"deployment_id":              d.ID.String(),
-			"source_artifact_id":         d.SourceArtifactID,
+			"deployment_id":               d.ID.String(),
+			"source_artifact_id":          d.SourceArtifactID,
 			"previous_signed_artifact_id": d.SignedArtifactID,
-			"apple_account_id":           d.AccountID,
-			"apple_id":                   d.AppleID,
-			"udid":                       d.Udid,
-			"device_name":                d.DeviceName,
-			"expiry_at":                  d.ExpiryAt.UTC().Format(time.RFC3339),
-			"artifact_id":                d.SourceArtifactID,
+			"apple_account_id":            d.AccountID,
+			"apple_id":                    d.AppleID,
+			"udid":                        d.Udid,
+			"device_name":                 d.DeviceName,
+			"expiry_at":                   d.ExpiryAt.UTC().Format(time.RFC3339),
+			"artifact_id":                 d.SourceArtifactID,
 		})
 		if err != nil {
 			continue

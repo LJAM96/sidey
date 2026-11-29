@@ -65,11 +65,6 @@ func main() {
 
 	server := api.NewServerWithLimits(pool, logger, auditClient, jobService, artifactStore,
 		os.Getenv("SIDEY_ADMIN_API_KEY"), int64(envInt("SIDEY_MAX_ARTIFACT_BYTES", 4<<30)))
-	if cidrs := os.Getenv("SIDEY_ENROLL_CIDRS"); cidrs != "" {
-		if err := server.SetEnrollCIDRs(cidrs); err != nil {
-			logger.Error("invalid SIDEY_ENROLL_CIDRS, keeping defaults", "error", err)
-		}
-	}
 
 	// Refresh scheduler: enqueues refresh jobs for deployments whose profile
 	// is within the lead window of expiry.
@@ -139,6 +134,24 @@ func main() {
 			}
 		}
 	}()
+
+	// GitHub update sources are independent of catalog discovery. Poll only
+	// explicitly configured deployments and leave installation to refresh.
+	githubInterval := time.Duration(envInt("GITHUB_UPDATE_POLL_SECONDS", 900)) * time.Second
+	if githubInterval > 0 {
+		go func() {
+			for {
+				if err := server.SyncGitHubUpdates(ctx); err != nil && ctx.Err() == nil {
+					logger.Warn("GitHub update check failed", "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(githubInterval):
+				}
+			}
+		}()
+	}
 
 	// Accretion discovered-feed mirror: add-only sync of community feeds,
 	// weekly by default (matches upstream discovery cadence). Runs on its

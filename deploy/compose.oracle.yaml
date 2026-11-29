@@ -14,14 +14,13 @@ services:
       - "443:443"
     environment:
       SIDEY_DOMAIN: ${SIDEY_DOMAIN:?SIDEY_DOMAIN must be set (public hostname)}
-      SIDEY_PUBLIC_EMAIL: ${SIDEY_PUBLIC_EMAIL:-}
     volumes:
       - ../deploy/config/gateway/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
     networks: [internal]
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://control-plane:8080/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -39,36 +38,8 @@ services:
       - ts-state:/var/lib/tailscale
     networks: [internal]
 
-  backup:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      PGHOST: postgres
-      PGUSER: sidey
-      PGDATABASE: sidey
-    secrets:
-      - db_password
-    volumes:
-      - backups:/backups
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        export PGPASSWORD="$$(cat /run/secrets/db_password)"
-        while true; do
-          ts="$$(date -u +%Y%m%dT%H%M%SZ)"
-          echo "backing up to /backups/sidey-$${ts}.sql.gz"
-          pg_dump -h postgres -U sidey -d sidey | gzip > "/backups/sidey-$${ts}.sql.gz"
-          find /backups -name 'sidey-*.sql.gz' -mtime +14 -delete
-          sleep 3600
-        done
-    networks: [internal]
 
 volumes:
   caddy-data:
   caddy-config:
   ts-state:
-  backups:

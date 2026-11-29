@@ -22,13 +22,18 @@ func testIPA(t *testing.T, bundleID string) []byte {
 // (e.g. iPhoneOS, AppleTVOS).
 func testIPAPlatform(t *testing.T, bundleID, sdkPlatform string) []byte {
 	t.Helper()
+	return testIPAVersion(t, bundleID, sdkPlatform, "1.0.0")
+}
+
+func testIPAVersion(t *testing.T, bundleID, sdkPlatform, version string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	plist := `<?xml version="1.0"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>` + bundleID + `</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleShortVersionString</key><string>` + version + `</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>MinimumOSVersion</key><string>14.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>` + sdkPlatform + `</string></array>

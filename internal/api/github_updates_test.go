@@ -1,0 +1,148 @@
+package api
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"sidey/internal/scheduler"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
+	truncate(t)
+	ctx := t.Context()
+	_, key := enrolAgent(t, "github fixture")
+	device := reportDevice(t, key, "00008120-0000000000000992")
+	deployment := newDeployment(t, device, "github")
+	other := newDeployment(t, device, "manual")
+	const bundle = "com.example.GitHubApp"
+	source, _ := newApprovedArtifactWithBundle(t, bundle)
+	var signed uuid.UUID
+	if err := pool.QueryRow(ctx, `
+		WITH account AS (INSERT INTO apple_accounts (label) VALUES ('github-fixture') RETURNING id)
+		INSERT INTO signed_artifacts (source_artifact_id, device_id, account_id, signed_bundle_identifier, profile_expiry_at)
+		SELECT $1, $2, id, 'com.example.GitHubApp.TEAM', now() + interval '7 days' FROM account
+		RETURNING id`, source, device).Scan(&signed); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uuid.UUID{deployment, other} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO installation_records (deployment_id, signed_artifact_id, provisioning_expiry_at)
+			VALUES ($1, $2, now() + interval '7 days')`, id, signed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, body := doJSON(t, "PUT", "/api/v1/admin/deployments/"+deployment.String()+"/github-source", adminKey,
+		map[string]string{"repository": "https://github.com/Owner/Repo", "asset_pattern": "App-*.ipa"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("save source: %d %v", res.StatusCode, body)
+	}
+
+	ipa := testIPAVersion(t, bundle, "iPhoneOS", "2.0.0")
+	assetID := int64(3_000_000_001)
+	prerelease := true
+	downloads := 0
+	fetches := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var data []byte
+		switch req.URL.String() {
+		case "https://api.github.com/repos/owner/repo/releases/latest":
+			fetches++
+			data, _ = json.Marshal(githubRelease{Prerelease: prerelease, Assets: []githubReleaseAsset{{
+				ID: assetID, Name: "App-2.0.0.ipa", Size: int64(len(ipa)), State: "uploaded",
+				Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(ipa)),
+				URL:    "https://github.com/owner/repo/releases/download/v2/App-2.0.0.ipa",
+			}}})
+		case "https://github.com/owner/repo/releases/download/v2/App-2.0.0.ipa":
+			downloads++
+			data = ipa
+		default:
+			t.Fatalf("unexpected URL %s", req.URL)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})}
+	poll := func() {
+		t.Helper()
+		if err := server.syncGitHubUpdates(ctx, client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if fetches != 0 {
+		t.Fatal("polled a source without auto-update consent")
+	}
+	for _, id := range []uuid.UUID{deployment, other} {
+		res, _ := doJSON(t, "PATCH", "/api/v1/admin/deployments/"+id.String()+"/auto-update", adminKey, map[string]bool{"enabled": true})
+		if res.StatusCode != http.StatusOK {
+			t.Fatal("could not opt in")
+		}
+	}
+	poll()
+	if downloads != 0 {
+		t.Fatal("downloaded prerelease")
+	}
+	prerelease = false
+	poll()
+	poll()
+	if downloads != 1 {
+		t.Fatalf("downloaded same asset %d times", downloads)
+	}
+
+	var staged uuid.UUID
+	var due time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT g.artifact_id, dep.next_refresh_due_at FROM github_update_sources g
+		JOIN deployments dep ON dep.id = g.deployment_id WHERE g.deployment_id = $1`, deployment).Scan(&staged, &due); err != nil {
+		t.Fatal(err)
+	}
+	if due.After(time.Now()) {
+		t.Fatal("new release did not bring the scheduled refresh forward")
+	}
+	if found, version, _, ok := server.resolveUpdateArtifact(ctx, deployment, source); !ok || found != staged || version != "2.0.0" {
+		t.Fatal("configured deployment did not select GitHub IPA")
+	}
+	if _, _, _, ok := server.resolveUpdateArtifact(ctx, other, source); ok {
+		t.Fatal("another deployment selected an IPA that it did not trust")
+	}
+	sched := scheduler.NewService(pool, server.logger, server.jobs, server.audit, scheduler.DefaultLead)
+	if n, err := sched.Run(ctx); err != nil || n != 1 {
+		t.Fatalf("release refresh scheduling: %d, %v", n, err)
+	}
+
+	assetID++
+	ipa = testIPAVersion(t, "com.example.WrongApp", "iPhoneOS", "3.0.0")
+	poll()
+	var errText string
+	var seen int64
+	if err := pool.QueryRow(ctx, `
+		SELECT last_error, last_asset_id FROM github_update_sources WHERE deployment_id = $1`, deployment).Scan(&errText, &seen); err != nil {
+		t.Fatal(err)
+	}
+	if errText == "" || seen != assetID {
+		t.Fatal("wrong bundle was not rejected")
+	}
+	poll()
+	if downloads != 2 {
+		t.Fatal("redownloaded rejected bytes")
+	}
+
+	res, _ = doJSON(t, "DELETE", "/api/v1/admin/deployments/"+deployment.String()+"/github-source", adminKey, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatal("could not remove source")
+	}
+	if _, _, _, ok := server.resolveUpdateArtifact(ctx, deployment, source); ok {
+		t.Fatal("removed source still authorized GitHub IPA")
+	}
+}

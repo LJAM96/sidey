@@ -11,7 +11,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("Server URL") {
-                    TextField("http://100.x.y.z:8080", text: $serverField)
+                    TextField("https://sidey.example.com", text: $serverField)
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -37,7 +37,7 @@ struct SettingsView: View {
                         showToken.toggle()
                     }
                     .font(.callout)
-                    Text("Leave blank to keep the current token.")
+                    Text("Choose Pair with QR Code to connect to a different server.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Save & Test Connection") {
@@ -45,7 +45,7 @@ struct SettingsView: View {
                         tokenField = ""
                         Task { await session.checkConnection() }
                     }
-                    .disabled(serverField.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(SessionStore.secureServerURL(serverField) == nil || (SessionStore.secureServerURL(serverField) != session.baseURL && tokenField.isEmpty))
                 }
 
                 Section("Notifications") {
@@ -95,15 +95,15 @@ struct SettingsView: View {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if !session.currentKnownHosts.isEmpty {
-                    Button("Search Again") {
+                if session.baseURL != nil {
+                    Button("Try Again") {
                         Task {
                             _ = await session.heal()
                         }
                     }
                     .font(.callout)
-                    .accessibilityLabel("Search again for the paired server")
-                    .accessibilityHint("Probes remembered addresses for the paired server and reconnects automatically on a match.")
+                    .accessibilityLabel("Try the paired server again")
+                    .accessibilityHint("Checks the configured HTTPS address.")
                 }
             }
         }

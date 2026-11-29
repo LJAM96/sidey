@@ -86,6 +86,8 @@
     color: var(--text-muted);
   }
 
+  [hidden] { display: none !important; }
+
   .btn {
     background: var(--surface-elevated);
     color: var(--text-primary);
@@ -547,17 +549,29 @@
   <div class="brand">
     <div class="brand-logo">S</div>
     <div>
-      <div class="brand-title">Sidey Control Plane</div>
-      <div class="brand-sub">Autonomous iOS & tvOS Sideloading</div>
+      <div class="brand-title">Sidey</div>
+      <div class="brand-sub">Private app deployment</div>
     </div>
   </div>
 
-  <div id="connBadge" class="live-badge">
-    <span class="dot"></span> <span id="connText">Connected</span>
+  <div style="display:flex; gap:12px; align-items:center;">
+    <div id="connBadge" class="live-badge">
+      <span class="dot"></span> <span id="connText">Connecting</span>
+    </div>
+    <button id="dashboardSignOut" type="button" class="btn btn-sm" hidden>Sign out</button>
   </div>
 </header>
 
 <main>
+  <section class="card" id="setupCard" hidden>
+    <div class="card-title">First install</div>
+    <p id="setupNext" aria-live="polite"></p>
+    <button id="setupAction" class="btn btn-primary" type="button"></button>
+  </section>
+  <details class="card">
+    <summary>Service status</summary>
+    <div id="serviceStatus" class="text-muted">Waiting for worker status.</div>
+  </details>
   <!-- Apple Account -->
   <section class="card" style="border-left: 3px solid var(--accent);">
     <div class="card-title">
@@ -579,12 +593,13 @@
           <span style="font-size:20px;">🔐</span>
           <div>
             <div style="font-weight:600; font-size:13.5px;" id="twofaMsg">Apple wants a verification code</div>
-            <div class="text-muted" style="font-size:12px; margin-top:2px;">A 6-digit code was just pushed to your trusted device (or SMS). Enter it below — the active job will pick it up automatically.</div>
+            <div class="text-muted" style="font-size:12px; margin-top:2px;">Respond before the prompt expires.</div>
           </div>
         </div>
         <div style="display:flex; gap:8px;">
           <input type="text" id="twofaInput" class="input-field mono" style="width:130px;" placeholder="6 digits" maxlength="6" inputmode="numeric" autocomplete="one-time-code">
-          <button class="btn btn-primary" onclick="submit2FACode()">Send Code</button>
+          <button id="twofaSubmit" class="btn btn-primary" onclick="submit2FACode()">Send code</button>
+          <div id="twofaMethods" style="display:flex; gap:8px; flex-wrap:wrap;"></div>
         </div>
       </div>
     </div>
@@ -593,7 +608,7 @@
       <summary>How signing & 2FA works</summary>
       <div class="guide-box" style="margin-top:10px;">
         <ul style="margin-left: 18px; display:flex; flex-direction:column; gap:6px;">
-          <li><strong>Connect account</strong>: Apple ID + password. Free Apple accounts sign up to 10 apps (bundle IDs) at a time.</li>
+          <li><strong>Connect account</strong>: Apple ID + password. A Personal Team can register up to 10 App IDs and install up to three apps per device.</li>
           <li><strong>2FA</strong>: When a signing job needs a code, Apple pushes it to your phone — this page shows a code box right here, and the job resumes as soon as you paste it in.</li>
           <li><strong>LiveContainer</strong>: run unlimited guest apps inside one container, using only 1 of your 10 App IDs.</li>
         </ul>
@@ -608,7 +623,8 @@
       <div style="display:flex; gap:10px; align-items:center;">
         <span id="deviceCountBadge" class="badge badge-neutral">0 Devices</span>
         <button class="btn btn-sm btn-primary" onclick="openAddDeviceModal()">+ Add Device</button>
-        <button class="btn btn-sm" onclick="openPairModal()" title="Mint a scoped token and show a pairing QR for the iOS app">Pair iOS app</button>
+        <button class="btn btn-sm" type="button" id="openUSBPairing">Pair iPhone over USB</button>
+        <button class="btn btn-sm" onclick="openPairModal()" title="Show a single-use pairing code for the iOS app">Pair iOS app</button>
       </div>
     </div>
 
@@ -680,7 +696,7 @@
         <div class="guide-box" style="margin-top:12px;">
           <strong>Connecting a new device:</strong>
           <ul style="margin-left: 18px; margin-top: 6px;">
-            <li><strong>Apple TV (tvOS)</strong>: Click <strong>+ Add Device</strong> above. The device will be ready for tvOS sideloading over the Tailnet.</li>
+            <li><strong>Apple TV (tvOS)</strong>: Click <strong>+ Add Device</strong> above. Apple TV requires the experimental device service configuration and a valid PIN pairing.</li>
             <li><strong>iPhone / iPad (Wireless RSD)</strong>: Ensure device is on the Tailnet (or Wi-Fi), and pair once over USB with: <code>pymobiledevice3 lockdown remotepairing --pair</code>. The <code>sidey-wireless-tunnel</code> service connects automatically.</li>
           </ul>
         </div>
@@ -919,10 +935,6 @@
         <label class="input-label">Apple Password</label>
         <input type="password" id="applePasswordInput" class="input-field" placeholder="Account Password" required autocomplete="new-password">
       </div>
-      <div>
-        <label class="input-label">2FA Code (If prompted on Apple Device / SMS)</label>
-        <input type="text" id="apple2FaInput" class="input-field" placeholder="6-digit verification code" autocomplete="off">
-      </div>
       <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:10px;">
         <button type="button" class="btn" onclick="closeAddAccountModal()">Cancel</button>
         <button type="submit" class="btn btn-primary">Connect Account</button>
@@ -974,9 +986,10 @@
         <option value="read">Read</option>
         <option value="read,control" selected>Read + Control</option>
       </select>
-      <button class="btn btn-primary" onclick="mintPairingToken()">Mint</button>
+      <button class="btn btn-primary" onclick="mintPairingToken()">Create pairing code</button>
     </div>
     <div id="pairResult" style="display:none; text-align:center; margin-bottom:12px;">
+      <p>Scan this code in Sidey within five minutes. It can be used once.</p>
       <div id="pairQr" style="display:inline-block; background:#fff; padding:8px; border-radius:8px;"></div>
       <div class="mono" id="pairPayload" style="font-size:11px; word-break:break-all; margin-top:8px;"></div>
       <div style="margin-top:8px;"><button class="btn btn-sm" onclick="copyPairPayload()">Copy pairing JSON</button></div>
@@ -1016,6 +1029,42 @@
   </div>
 </div>
 
+<dialog id="usbPairingDialog" class="card" aria-labelledby="usbPairingTitle" style="width:min(calc(100% - 32px), 480px); margin:auto;">
+  <h2 id="usbPairingTitle">Pair iPhone over USB</h2>
+  <p id="usbPairingStatus" role="status" style="margin:12px 0 18px;"></p>
+  <form method="dialog" style="display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap;">
+    <button class="btn" type="submit">Close</button>
+    <button class="btn btn-primary" type="button" id="startUSBPairing">Choose iPhone</button>
+  </form>
+</dialog>
+<script type="module" src="usb-pairing.js"></script>
+
+<dialog id="githubSourceDialog" class="card" aria-labelledby="githubSourceTitle" style="width:min(calc(100% - 32px), 480px); margin:auto;">
+  <h2 id="githubSourceTitle">GitHub update source</h2>
+  <form id="githubSourceForm" class="account-form" style="margin-top:14px;">
+    <label class="input-label" for="githubRepository">Public repository</label>
+    <input id="githubRepository" class="input-field" placeholder="owner/repository" required>
+    <label class="input-label" for="githubAssetPattern">Release asset</label>
+    <input id="githubAssetPattern" class="input-field" placeholder="MyApp.ipa or MyApp-*.ipa" required>
+    <p class="text-muted">Turn on Auto-update to let this repository publish updates to this app. The asset pattern must match one IPA per release.</p>
+    <p id="githubSourceStatus" role="status"></p>
+    <div style="display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px;">
+      <button id="removeGitHubSource" type="button" class="btn btn-danger">Remove source</button>
+      <button type="button" class="btn" onclick="document.getElementById('githubSourceDialog').close()">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save source</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dashboardLogin">
+  <form id="dashboardLoginForm">
+    <h2>Sign in to Sidey</h2>
+    <label for="dashboardAdminKey">Administrator key</label>
+    <input id="dashboardAdminKey" type="password" class="input-field" required autofocus>
+    <p id="dashboardLoginError" role="alert"></p>
+    <button class="btn btn-primary" type="submit">Sign in</button>
+  </form>
+</dialog>
 <script src="vendor/qrcode.min.js"></script>
 <script>
 let selectedFile = null;
@@ -1023,10 +1072,58 @@ let liveDevices = [];
 let liveAccounts = [];
 let storeAppsList = [];
 
+const dashboardLogin = document.getElementById("dashboardLogin");
+const dashboardLoginError = document.getElementById("dashboardLoginError");
+
 async function apiFetch(url, options = {}) {
-  options.headers = options.headers || {};
-  return fetch(url, options);
+  const response = await fetch(url, options);
+  if (response.status === 401 && !dashboardLogin.open) dashboardLogin.showModal();
+  return response;
 }
+
+dashboardLogin.addEventListener("cancel", event => event.preventDefault());
+document.getElementById("dashboardSignOut").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/v1/dashboard/session", { method: "DELETE" });
+    if (!response.ok) throw new Error("Sign-out failed");
+    location.reload();
+  } catch {
+    showToast("Could not sign out. Check your connection.");
+  }
+});
+document.getElementById("dashboardLoginForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (location.protocol !== "https:") {
+    dashboardLoginError.textContent = "Open Sidey over HTTPS to sign in.";
+    return;
+  }
+  const key = document.getElementById("dashboardAdminKey");
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/v1/dashboard/session", {
+      method: "POST", headers: { Authorization: "Bearer " + key.value }
+    });
+    if (!response.ok) {
+      dashboardLoginError.textContent = response.status === 429
+        ? "Too many attempts. Wait a minute and try again." : "Check your administrator key.";
+      return;
+    }
+    const config = await fetch("/api/v1/config").then(response => response.json());
+    if (!config.signed_in) {
+      dashboardLoginError.textContent = "Open Sidey over HTTPS to sign in.";
+      return;
+    }
+    key.value = "";
+    dashboardLoginError.textContent = "";
+    dashboardLogin.close();
+    location.reload();
+  } catch {
+    dashboardLoginError.textContent = "Could not reach Sidey. Try again.";
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function updateBadge(badgeEl, state) {
   if (!badgeEl) return;
@@ -1576,7 +1673,15 @@ sideloadBtn.onclick = async () => {
         const jobsRes = await apiFetch("/api/v1/dashboard/jobs");
         if (jobsRes.ok) {
           const jobsData = await jobsRes.json();
-          const job = jobsData.rows.find(j => j.id === jobId);
+          const rows = jobsData.rows || [];
+          const signing = rows.find(job => job.id === jobId);
+          const install = mode === "livecontainer" ? signing : rows.find(job =>
+            job.job_type === "install" && job.parameters?.source_job_id === jobId
+          );
+          const job = mode === "livecontainer" || signing?.state !== "completed" ? signing : install;
+          if (!job && signing?.state === "completed") {
+            step3Hint.textContent = "Signed. Waiting for the device service to claim the install.";
+          }
           if (job) {
             const elapsed = Math.round((Date.now() - jobStartTs) / 1000);
             if (job.state === "completed") {
@@ -1590,8 +1695,12 @@ sideloadBtn.onclick = async () => {
                 step4Status.textContent = "👉";
                 step4Hint.textContent = "Waiting for you to import on the phone — the file is already in LiveContainer's Documents folder.";
               } else {
-                step4Status.className = "step-status done";
-                step4Status.textContent = "✓";
+                step3Hint.textContent = "Installed on the device.";
+                step4Status.className = job.result?.verified ? "step-status done" : "step-status";
+                step4Status.textContent = job.result?.verified ? "✓" : "!";
+                step4Hint.textContent = job.result?.verified
+                  ? "Verified the installed bundle and version. Open the app on your device."
+                  : "The device service did not report verification. Check the app on your device.";
               }
               sideloadBtn.disabled = false;
               fetchDashboard();
@@ -1602,7 +1711,7 @@ sideloadBtn.onclick = async () => {
               const msg = friendlyJobError(job);
               step3Hint.className = "step-hint warn";
               step3Hint.textContent = msg;
-              alert("Installation failed:\n\n" + msg);
+              showToast(msg);
               sideloadBtn.disabled = false;
             } else {
               const progress = `Working… attempt ${job.attempt}, ${elapsed}s elapsed`;
@@ -1831,15 +1940,15 @@ function renderStoreApps(apps) {
         <select class="select-input" style="padding:2px 8px; font-size:11px; width:auto; flex:1;" onchange="changeAppVersion('${a.id}', this.value)">
           ${versions.map((v, i) => `
             <option value="${i}" ${i === activeIdx ? 'selected' : ''}>
-              ${v.channel === 'stable' ? '🟢 Stable' : v.channel === 'beta' ? '🟡 Beta' : '🔵 ' + v.channel} (${v.version})
+              ${v.channel === 'stable' ? '🟢 Stable' : v.channel === 'beta' ? '🟡 Beta' : '🔵 ' + escapeHtml(v.channel)} (${escapeHtml(v.version)})
             </option>
           `).join('')}
         </select>
       </div>
     ` : `
       <div style="margin-top: 6px; display:flex; gap:6px; align-items:center;">
-        <span class="badge ${channelBadgeClass}" style="font-size:9px; padding:2px 6px;">${activeVer.channel.toUpperCase()}</span>
-        <span class="mono" style="font-size:11px; color:var(--text-secondary);">${activeVer.version}</span>
+        <span class="badge ${channelBadgeClass}" style="font-size:9px; padding:2px 6px;">${escapeHtml(activeVer.channel.toUpperCase())}</span>
+        <span class="mono" style="font-size:11px; color:var(--text-secondary);">${escapeHtml(activeVer.version)}</span>
       </div>
     `;
 
@@ -1847,15 +1956,15 @@ function renderStoreApps(apps) {
     const actionButtonsHtml = isLiveContainerApp ? `
       <div class="store-actions">
         <button class="btn btn-sm btn-primary" style="flex:1; justify-content:center;" onclick="installStoreApp('${a.id}', 'native')">📲 Install LiveContainer (Native)</button>
-        <button class="btn btn-sm" style="padding:5px 8px;" title="Watch for updates" onclick="toggleSubscription('${a.bundle_id}')">Watch</button>
-        <a href="${activeVer.download_url}" target="_blank" class="btn btn-sm" style="padding:5px 8px;" title="Download IPA">⬇</a>
+        <button class="btn btn-sm" style="padding:5px 8px;" title="Watch for updates" onclick="toggleSubscription(${inlineArg(a.bundle_id)})">Watch</button>
+        <a href="${httpsURL(activeVer.download_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="padding:5px 8px;" title="Download IPA">⬇</a>
       </div>
     ` : `
       <div class="store-actions">
         <button class="btn btn-sm btn-primary" style="flex:1; justify-content:center;" onclick="installStoreApp('${a.id}', 'livecontainer')">⚡ LiveContainer</button>
         <button class="btn btn-sm" style="flex:1; justify-content:center;" onclick="installStoreApp('${a.id}', 'native')">📲 Native</button>
-        <button class="btn btn-sm" style="padding:5px 8px;" title="Watch for updates" onclick="toggleSubscription('${a.bundle_id}')">Watch</button>
-        <a href="${activeVer.download_url}" target="_blank" class="btn btn-sm" style="padding:5px 8px;" title="Download IPA">⬇</a>
+        <button class="btn btn-sm" style="padding:5px 8px;" title="Watch for updates" onclick="toggleSubscription(${inlineArg(a.bundle_id)})">Watch</button>
+        <a href="${httpsURL(activeVer.download_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="padding:5px 8px;" title="Download IPA">⬇</a>
       </div>
     `;
 
@@ -1863,14 +1972,14 @@ function renderStoreApps(apps) {
       <div class="store-card" id="card-${a.id}">
         <div>
           <div class="store-card-header">
-            <img class="store-icon" src="${a.icon_url || 'data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'">
+            <img class="store-icon" src="${httpsURL(a.icon_url) || 'data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'">
             <div class="store-info">
-              <div class="store-app-name" title="${a.name}">${a.name}</div>
-              <div class="store-app-dev">${a.developer || 'Developer'} • <span class="badge badge-neutral" style="font-size:9px; padding:1px 5px;">${a.source}</span></div>
+              <div class="store-app-name" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</div>
+              <div class="store-app-dev">${escapeHtml(a.developer || 'Developer')} • <span class="badge badge-neutral" style="font-size:9px; padding:1px 5px;">${escapeHtml(a.source)}</span></div>
               ${versionSelectorHtml}
             </div>
           </div>
-          <div class="store-desc" style="margin-top:10px;">${a.description || 'No description provided.'}</div>
+          <div class="store-desc" style="margin-top:10px;">${escapeHtml(a.description || 'No description provided.')}</div>
         </div>
 
         ${actionButtonsHtml}
@@ -1902,14 +2011,14 @@ async function installStoreApp(appId, mode) {
   }
 
   const modeName = mode === "livecontainer" ? "LiveContainer (0 slots used)" : "Native Home Screen (1 slot)";
-  if (!confirm(`Install "${app.name} (${activeVer.version})" to your device via ${modeName}?`)) return;
+  if (!confirm(`Install "${app.name} (${escapeHtml(activeVer.version)})" to your device via ${modeName}?`)) return;
 
   try {
     const res = await apiFetch("/api/v1/admin/store/install", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: `${app.name}-${activeVer.version}`,
+        name: `${app.name}-${escapeHtml(activeVer.version)}`,
         download_url: activeVer.download_url,
         device_id: deviceId,
         mode: mode,
@@ -1918,7 +2027,7 @@ async function installStoreApp(appId, mode) {
     });
     if (!res.ok) throw new Error(await res.text());
     const body = await res.json().catch(() => ({}));
-    alert(body.message || `Started "${app.name} (${activeVer.version})"! Track progress in the Job Activity table.`);
+    alert(body.message || `Started "${app.name} (${escapeHtml(activeVer.version)})"! Track progress in the Job Activity table.`);
     fetchDashboard();
   } catch(err) {
     alert("Failed to start store installation: " + err.message);
@@ -1940,11 +2049,11 @@ async function fetchUpdates() {
     count.textContent = `${updates.length} deployment${updates.length === 1 ? '' : 's'} with a newer version in the catalog`;
     list.innerHTML = `<table style="width:100%; font-size:13px;"><tbody>` + updates.map(u => `
       <tr>
-        <td><strong>${u.app_name || u.bundle_id}</strong><br><span class="text-muted mono" style="font-size:11px;">${u.bundle_id}</span></td>
-        <td>${u.device_name || (u.kind === 'subscription' ? 'watched' : '')}</td>
-        <td class="mono">${u.current_version ? u.current_version + ' &rarr; ' : ''}<strong>${u.latest_version}</strong></td>
-        <td class="text-muted">${u.source_name || ''}</td>
-        <td style="text-align:right;"><button class="btn btn-sm" onclick="importUpdate('${u.latest_download_url}', '${(u.app_name || u.bundle_id).replace(/'/g, "\\'")}-${u.latest_version}', '${u.device_id || ''}')">Import</button>${u.kind === 'subscription' ? ` <button class="btn btn-sm" onclick="unwatchApp('${u.bundle_id}')">Unwatch</button>` : ''}</td>
+        <td><strong>${escapeHtml(u.app_name || u.bundle_id)}</strong><br><span class="text-muted mono" style="font-size:11px;">${escapeHtml(u.bundle_id)}</span></td>
+        <td>${escapeHtml(u.device_name || (u.kind === 'subscription' ? 'watched' : ''))}</td>
+        <td class="mono">${u.current_version ? escapeHtml(u.current_version) + ' &rarr; ' : ''}<strong>${escapeHtml(u.latest_version)}</strong></td>
+        <td class="text-muted">${escapeHtml(u.source_name || '')}</td>
+        <td style="text-align:right;"><button class="btn btn-sm" onclick="importUpdate(${inlineArg(u.latest_download_url)}, ${inlineArg((u.app_name || u.bundle_id) + "-" + u.latest_version)}, ${inlineArg(u.device_id)})">Import</button>${u.kind === 'subscription' ? ` <button class="btn btn-sm" onclick="unwatchApp(${inlineArg(u.bundle_id)})">Unwatch</button>` : ''}</td>
       </tr>`).join("") + `</tbody></table>`;
   } catch(e) {
     block.style.display = "none";
@@ -2017,7 +2126,7 @@ async function loadPairTokens() {
     if (toks.length === 0) { list.innerHTML = "No tokens yet."; return; }
     list.innerHTML = toks.map(t => `
       <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px solid var(--surface-border);">
-        <span><strong>${t.name}</strong> <span class="text-muted">[${(t.scopes || []).join(",")}]</span>${t.revoked_at ? ' <span class="badge badge-neutral">revoked</span>' : ''}</span>
+        <span><strong>${escapeHtml(t.name)}</strong> <span class="text-muted">[${(t.scopes || []).join(",")}]</span>${t.revoked_at ? ' <span class="badge badge-neutral">revoked</span>' : ''}</span>
         ${t.revoked_at ? '' : `<button class="btn btn-sm" onclick="revokePairToken('${t.id}')">Revoke</button>`}
       </div>`).join("");
   } catch(e) { list.innerHTML = "Failed to load tokens."; }
@@ -2025,22 +2134,26 @@ async function loadPairTokens() {
 async function mintPairingToken() {
   const name = document.getElementById("pairTokenName").value.trim() || "iOS app";
   const scopes = document.getElementById("pairTokenScopes").value.split(",");
+  if (location.protocol !== "https:") {
+    alert("Open Sidey over HTTPS to create a pairing code.");
+    return;
+  }
   try {
-    const res = await apiFetch("/api/v1/admin/device-tokens", {
+    const res = await apiFetch("/api/v1/admin/pairing-codes", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name, scopes: scopes })
     });
     if (!res.ok) throw new Error(await res.text());
     const body = await res.json();
-    const payload = JSON.stringify({ v: 1, url: window.location.origin, token: body.token });
+    const payload = JSON.stringify({ v: 2, url: window.location.origin, code: body.code });
     pairPayloadText = payload;
     document.getElementById("pairPayload").textContent = payload;
     const qr = document.getElementById("pairQr");
     qr.innerHTML = "";
     new QRCode(qr, { text: payload, width: 180, height: 180, correctLevel: QRCode.CorrectLevel.M });
     document.getElementById("pairResult").style.display = "block";
-    loadPairTokens();
+
   } catch(err) { alert("Mint failed: " + err.message); }
 }
 function copyPairPayload() {
@@ -2062,11 +2175,11 @@ function openLiveContainerModal() {
   modal.style.display = "flex";
 
   const devSel = document.getElementById("lcDeviceSelect");
-  devSel.innerHTML = liveDevices.map(d => `<option value="${d.id}">${d.device_name || 'Device'} (${d.model || d.platform})</option>`).join("");
+  devSel.innerHTML = liveDevices.map(d => `<option value="${d.id}">${escapeHtml(d.device_name || 'Device')} (${escapeHtml(d.model || d.platform)})</option>`).join("");
 
   const accSel = document.getElementById("lcAccountSelect");
   accSel.innerHTML = '<option value="auto">Auto (Best Available Account)</option>' +
-    liveAccounts.map(a => `<option value="${a.label}">${a.label} (${a.registered_app_id_count || 0}/3 slots used)</option>`).join("");
+    liveAccounts.map(a => `<option value="${escapeHtml(a.label)}">${escapeHtml(a.label)} (${a.registered_app_id_count || 0} App IDs used)</option>`).join("");
 }
 
 function closeLiveContainerModal() {
@@ -2139,19 +2252,17 @@ document.getElementById("addAccountForm").onsubmit = async (e) => {
   e.preventDefault();
   const appleId = document.getElementById("appleIdInput").value.trim();
   const applePassword = document.getElementById("applePasswordInput").value.trim();
-  const twoFactorCode = document.getElementById("apple2FaInput").value.trim();
 
   try {
     const res = await apiFetch("/api/v1/admin/apple-accounts/credentials", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ apple_id: appleId, apple_password: applePassword, two_factor_code: twoFactorCode })
+      body: JSON.stringify({ apple_id: appleId, apple_password: applePassword })
     });
     if (!res.ok) throw new Error(await res.text());
     closeAddAccountModal();
     document.getElementById("appleIdInput").value = "";
     document.getElementById("applePasswordInput").value = "";
-    document.getElementById("apple2FaInput").value = "";
     alert(`Account ${appleId} added successfully!`);
     fetchDashboard();
   } catch (err) {
@@ -2234,6 +2345,19 @@ function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 }
 
+function inlineArg(value) {
+  return escapeHtml(JSON.stringify(String(value ?? "")));
+}
+
+function httpsURL(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? escapeHtml(url.href) : "";
+  } catch {
+    return "";
+  }
+}
+
 function showToast(msg) {
   let t = document.getElementById("toast");
   if (!t) {
@@ -2248,44 +2372,125 @@ function showToast(msg) {
   t._h = setTimeout(() => t.classList.remove("show"), 4500);
 }
 
-async function submit2FACode() {
-  const code = document.getElementById("twofaInput").value.trim();
-  if (!/^\d{6}$/.test(code)) { showToast("Enter the 6-digit code from your phone"); return; }
+let activeSigningPrompt;
+async function submit2FACode(action) {
+  const prompt = activeSigningPrompt;
+  if (!prompt) return;
+  const input = document.getElementById("twofaInput");
+  const answer = action || input.value.trim();
+  if (!action && !/^\d{6}$/.test(answer)) { showToast("Enter the six-digit code from Apple"); return; }
   try {
     const res = await apiFetch("/api/v1/admin/apple-accounts/2fa-code", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ two_factor_code: code })
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: prompt.job_id, prompt_id: prompt.id, two_factor_code: answer })
     });
-    if (!res.ok) throw new Error(await res.text());
-    document.getElementById("twofaInput").value = "";
-    document.getElementById("twofaStrip").style.display = "none";
-    showToast("Code sent — the signing job is resuming");
+    if (!res.ok) throw new Error((await res.json()).error);
+    input.value = "";
+    showToast("Response sent");
   } catch (err) {
-    showToast("Failed to send code: " + err.message);
+    showToast(err.message || "Could not respond to Apple");
+  } finally {
+    await scan2FA();
   }
 }
 
-function scan2FA(jobsRows) {
+async function scan2FA() {
   const strip = document.getElementById("twofaStrip");
-  if (!strip) return;
-  const now = Date.now();
-  const active = (jobsRows || []).find(j =>
-    (j.job_type === "sign" || j.job_type === "refresh") &&
-    j.state !== "completed" && j.state !== "dead" &&
-    (now - new Date(j.updated_at || j.created_at).getTime()) < 10 * 60 * 1000
-  );
-  const authFail = (jobsRows || []).find(j =>
-    (j.error_category === "auth" || /verification code|2fa|two.?factor/i.test(j.error_details || "")) &&
-    j.state !== "completed" &&
-    (now - new Date(j.updated_at || j.created_at).getTime()) < 10 * 60 * 1000
-  );
-  if (!active && !authFail) { strip.style.display = "none"; return; }
-  strip.style.display = "block";
-  document.getElementById("twofaMsg").textContent = authFail
-    ? "Apple wants a verification code"
-    : "Signing in progress — Apple may push a code to your phone";
+  const response = await apiFetch("/api/v1/admin/apple-accounts/2fa-prompts");
+  if (!response.ok) return;
+  const prompt = (await response.json()).prompts[0];
+  if (prompt?.id === activeSigningPrompt?.id) return;
+  activeSigningPrompt = prompt;
+  strip.style.display = prompt ? "block" : "none";
+  if (!prompt) return;
+  const input = document.getElementById("twofaInput");
+  input.value = "";
+  input.hidden = document.getElementById("twofaSubmit").hidden = prompt.method === "choose_method";
+  document.getElementById("twofaMsg").textContent = {
+    sms: "Enter the verification code from your text message",
+    trusted_device: "Enter the verification code from your trusted Apple device",
+    choose_method: "Choose how Apple should send a verification code"
+  }[prompt.method] || "Apple verification";
+  const choices = document.getElementById("twofaMethods");
+  choices.replaceChildren();
+  const add = (title, answer) => {
+    const button = document.createElement("button");
+    button.className = "btn btn-sm";
+    button.textContent = title;
+    button.addEventListener("click", () => submit2FACode(answer));
+    choices.append(button);
+  };
+  add("Use trusted device", "d");
+  for (const number of prompt.numbers || []) add("Text ••" + number.last_two_digits, "p" + number.id);
+  if (prompt.method !== "choose_method") add("Resend", "r");
+  add("Cancel sign-in", "cancel");
 }
+
+
+async function setAutoUpdate(deploymentId, enabled, button, repository, assetPattern) {
+  const catalogSource = enabled && repository ? { repository, asset_pattern: assetPattern } : null;
+  if (catalogSource && !confirm(`Install updates from ${repository} when a stable GitHub release contains one IPA matching ${assetPattern}?`)) return;
+  button.disabled = true;
+  try {
+    const response = await apiFetch("/api/v1/admin/deployments/" + encodeURIComponent(deploymentId) + "/auto-update", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled, catalog_source: catalogSource })
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || "Could not change auto-update");
+    }
+    showToast(catalogSource ? "Automatic GitHub updates are on." : enabled ? "Automatic app updates are on." : "Automatic app updates are off.");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+    await fetchDashboard();
+  }
+}
+
+const githubSourceDialog = document.getElementById("githubSourceDialog");
+const githubSourceForm = document.getElementById("githubSourceForm");
+const githubSourceStatus = document.getElementById("githubSourceStatus");
+
+function openGitHubSource(id, repository, asset, checkedAt, error, configured) {
+  githubSourceForm.dataset.deploymentId = id;
+  document.getElementById("githubRepository").value = repository;
+  document.getElementById("githubAssetPattern").value = asset;
+  document.getElementById("removeGitHubSource").hidden = !configured;
+  githubSourceStatus.textContent = error || (checkedAt ? "Last checked " + fmtDate(checkedAt) : "");
+  githubSourceDialog.showModal();
+}
+
+async function saveGitHubSource(method) {
+  const buttons = Array.from(githubSourceForm.querySelectorAll("button"));
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    const options = { method };
+    if (method === "PUT") {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify({
+        repository: document.getElementById("githubRepository").value,
+        asset_pattern: document.getElementById("githubAssetPattern").value
+      });
+    }
+    const url = "/api/v1/admin/deployments/" + encodeURIComponent(githubSourceForm.dataset.deploymentId) + "/github-source";
+    const response = await apiFetch(url, options);
+    if (!response.ok) throw new Error((await response.json()).error || "Could not save GitHub source");
+    githubSourceDialog.close();
+    await fetchDashboard();
+  } catch (error) {
+    githubSourceStatus.textContent = error.message;
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+
+githubSourceForm.addEventListener("submit", event => {
+  event.preventDefault();
+  void saveGitHubSource("PUT");
+});
+document.getElementById("removeGitHubSource").addEventListener("click", () => void saveGitHubSource("DELETE"));
 
 function renderDeviceApps(refRows, devRows) {
   const el = document.getElementById("deviceAppsList");
@@ -2312,13 +2517,14 @@ function renderDeviceApps(refRows, devRows) {
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
           <span class="badge ${d.pairing_status === "paired" ? "badge-success" : "badge-warning"}">${escapeHtml(d.pairing_status || "unknown")}</span>
-          ${d.id ? `<button class="btn btn-sm btn-danger" onclick="deleteDevice('${d.id}','${deviceLabel}')">&times;</button>` : ""}
+          ${d.id ? `<button class="btn btn-sm btn-danger" onclick="deleteDevice('${d.id}',${inlineArg(d.device_name || 'Device')})">&times;</button>` : ""}
         </div>
       </div>
       <div class="app-row app-row-head">
         <span>App</span><span>Signing Days Left</span><span>Profile Expiry</span><span>Refresh</span><span></span>
       </div>
       ${apps.map(a => {
+        const suggestedRepo = a.github_repository ? "" : a.catalog_github_repository;
         const appLabel = escapeHtml((a.app_name || a.bundle_identifier || "App").replace(/\.ipa$/i, ""));
         const refreshState = a.last_refresh_result === "ok" || a.last_refresh_result === "completed" ? "ok" : (a.last_refresh_result || "—");
         const okBadge = refreshState === "ok" ? "badge-success" : refreshState === "failed" ? "badge-error" : "badge-neutral";
@@ -2336,7 +2542,16 @@ function renderDeviceApps(refRows, devRows) {
             <span class="badge ${okBadge}">${refreshState}</span>
             <span class="badge badge-neutral">${escapeHtml(a.refresh_job_state || "idle")}</span>
           </div>
-          <div style="text-align:right;">${reSignBtn}</div>
+          <div style="text-align:right;">
+            ${reSignBtn}
+            ${a.deployment_id ? `<button class="btn btn-sm ${a.auto_update === true ? "btn-primary" : ""}" aria-pressed="${a.auto_update === true}"
+              title="Install newer approved stable IPAs during signing refresh"
+              onclick="setAutoUpdate(${inlineArg(a.deployment_id)}, ${a.auto_update !== true}, this, ${inlineArg(suggestedRepo)}, ${inlineArg(a.catalog_github_asset_pattern)})">Auto-update ${a.auto_update === true ? "on" : "off"}</button>` : ""}
+            ${a.deployment_id ? `<button class="btn btn-sm" type="button"
+              onclick="openGitHubSource(${inlineArg(a.deployment_id)}, ${inlineArg(a.github_repository || suggestedRepo)}, ${inlineArg(a.github_asset_pattern || a.catalog_github_asset_pattern)}, ${inlineArg(a.github_last_checked_at)}, ${inlineArg(a.github_last_error)}, ${Boolean(a.github_repository)})">${a.github_repository ? "Edit GitHub source" : "GitHub source"}</button>` : ""}
+            ${a.github_repository ? `<div class="text-muted">${escapeHtml(a.github_repository)}</div>`
+              : suggestedRepo ? `<div class="text-muted">Catalog source ${escapeHtml(suggestedRepo)}</div>` : ""}
+          </div>
         </div>`;
       }).join("")}
     </div>`;
@@ -2403,7 +2618,7 @@ function renderAppIdsResult(jobRow) {
           <td>${escapeHtml(a.name || "—")}</td>
           <td class="mono" style="font-size:10px; color:var(--text-muted);" title="${escapeHtml(a.app_id_id || "")}">${escapeHtml((a.app_id_id || "").slice(0, 14))}…</td>
           <td style="text-align:right;">
-            <button class="btn btn-sm btn-danger" onclick="deleteAppId('${escapeHtml(a.app_id_id || "")}','${escapeHtml(a.identifier || "")}')">Delete</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteAppId(${inlineArg(a.app_id_id)},${inlineArg(a.identifier)})">Delete</button>
           </td>
         </tr>`).join("");
 }
@@ -2453,6 +2668,54 @@ async function deleteAppId(appIdId, identifier) {
   }
 }
 
+function deviceReachable(device) {
+  const seen = Date.parse(device.last_connected_at);
+  return Number.isFinite(seen) && Date.now() - seen < 3 * 60 * 1000;
+}
+
+function renderFirstInstall(refreshRows) {
+  const card = document.getElementById("setupCard");
+  const installed = refreshRows.some(row => row.profile_expiry_at);
+  card.hidden = installed;
+  if (installed) return;
+  const button = document.getElementById("setupAction");
+  const next = document.getElementById("setupNext");
+  button.hidden = false;
+  if (!liveDevices.some(deviceReachable)) {
+    next.textContent = "Pair your unlocked iPhone over USB, then start its wireless tunnel.";
+    button.textContent = "Pair iPhone over USB";
+    button.onclick = () => document.getElementById("openUSBPairing").click();
+  } else if (liveAccounts.length === 0) {
+    next.textContent = "Connect the Apple Account that will sign apps for this device.";
+    button.textContent = "Connect Apple Account";
+    button.onclick = openAddAccountModal;
+  } else {
+    next.textContent = "Choose an IPA you have permission to install. Sidey will sign it, transfer it, and verify it on the device.";
+    button.textContent = "Choose IPA";
+    button.onclick = () => {
+      document.getElementById("sideloadPanel").style.display = "block";
+      document.getElementById("ipaFileInput").click();
+    };
+  }
+}
+
+async function renderServiceStatus(jobRows) {
+  const response = await apiFetch("/api/v1/dashboard/agents");
+  if (!response.ok) return;
+  const agents = (await response.json()).rows || [];
+  const signing = agents.find(agent => agent.role === "signing-worker");
+  const device = agents.find(agent => agent.role === "device-service");
+  const recent = agent => agent && Date.now() - Date.parse(agent.last_heartbeat_at) < 3 * 60 * 1000;
+  const pending = jobRows.filter(job => job.state === "pending");
+  const parts = [
+    "Signing worker: " + (recent(signing) ? "Online" : "Offline"),
+    "Device service: " + (recent(device) ? "Online" : "Offline"),
+    pending.length + " queued" + (pending.length ? " · oldest " + fmtDate(pending.at(-1).created_at) : ""),
+  ];
+  if (signing?.capabilities?.apple_pause_reason) parts.push(signing.capabilities.apple_pause_reason);
+  document.getElementById("serviceStatus").textContent = parts.join(" · ");
+}
+
 async function fetchDashboard() {
   const connBadge = document.getElementById("connBadge");
   const connText = document.getElementById("connText");
@@ -2465,6 +2728,7 @@ async function fetchDashboard() {
       connText.textContent = "Error";
       return;
     }
+    document.getElementById("dashboardSignOut").hidden = false;
     connBadge.className = "live-badge";
     connText.textContent = "Live " + new Date().toLocaleTimeString();
 
@@ -2475,12 +2739,12 @@ async function fetchDashboard() {
 
     const currentSelected = targetDeviceSelect.value || (devRows.length > 0 ? devRows[0].id : "");
     targetDeviceSelect.innerHTML = devRows.length === 0 ? '<option value="">No connected devices detected</option>' :
-      devRows.map(d => `<option value="${d.id}" ${d.id === currentSelected ? 'selected' : ''}>${d.device_name || 'Device'} (${d.model || d.platform}) [${d.platform}]</option>`).join("");
+      devRows.map(d => `<option value="${d.id}" ${d.id === currentSelected ? 'selected' : ''}>${escapeHtml(d.device_name || 'Device')} (${escapeHtml(d.model || d.platform)}) [${escapeHtml(d.platform)}]</option>`).join("");
 
     const iaDeviceSel = document.getElementById("installedAppsDeviceSelect");
     const iaCurrent = iaDeviceSel.value || currentSelected || (devRows.length > 0 ? devRows[0].id : "");
     iaDeviceSel.innerHTML = devRows.length === 0 ? '<option value="">No connected devices detected</option>' :
-      devRows.map(d => `<option value="${d.id}" ${d.id === iaCurrent ? 'selected' : ''}>${d.device_name || 'Device'} (${d.model || d.platform}) [${d.platform}]</option>`).join("");
+      devRows.map(d => `<option value="${d.id}" ${d.id === iaCurrent ? 'selected' : ''}>${escapeHtml(d.device_name || 'Device')} (${escapeHtml(d.model || d.platform)}) [${escapeHtml(d.platform)}]</option>`).join("");
 
     checkSideloadReady();
 
@@ -2490,16 +2754,16 @@ async function fetchDashboard() {
     } else {
       devicesList.innerHTML = devRows.map(d => `
         <tr>
-          <td><strong>${d.device_name || 'Unnamed Device'}</strong></td>
+          <td><strong>${escapeHtml(d.device_name || 'Unnamed Device')}</strong></td>
           <td><span class="badge badge-neutral">${d.platform || 'ios'}</span></td>
-          <td>${d.model || '—'}</td>
-          <td>${d.os_version || '—'}</td>
-          <td class="mono" style="font-size:11px;">${d.udid || '—'}</td>
-          <td><span class="badge ${d.pairing_status === 'paired' ? 'badge-success' : 'badge-warning'}">${d.pairing_status || 'unknown'}</span></td>
+          <td>${escapeHtml(d.model || '—')}</td>
+          <td>${escapeHtml(d.os_version || '—')}</td>
+          <td class="mono" style="font-size:11px;">${escapeHtml(d.udid || '—')}</td>
+          <td><span class="badge ${d.pairing_status === 'paired' ? 'badge-success' : 'badge-warning'}">${escapeHtml(d.pairing_status || 'unknown')}</span></td>
           <td>
             <div style="display:flex; gap:6px;">
               <button class="btn btn-sm" onclick="selectDeviceForSideload('${d.id}')">Select</button>
-              <button class="btn btn-sm btn-danger" onclick="deleteDevice('${d.id}', '${d.device_name || 'Device'}')">&times;</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteDevice('${d.id}', ${inlineArg(d.device_name || 'Device')})">&times;</button>
             </div>
           </td>
         </tr>
@@ -2539,7 +2803,7 @@ async function fetchDashboard() {
         accRows.map(a => {
           const { used, max, free } = slotInfo(a);
           const isFull = free <= 0;
-          return `<option value="${a.label}" ${a.label === currentAccountChoice ? 'selected' : ''} ${isFull ? 'style="color:var(--text-muted);"' : ''}>${a.label} — ${used}/${max} App IDs ${isFull ? '(FULL)' : `(${free} free)`}</option>`;
+          return `<option value="${escapeHtml(a.label)}" ${a.label === currentAccountChoice ? 'selected' : ''} ${isFull ? 'style="color:var(--text-muted);"' : ''}>${escapeHtml(a.label)} — ${used}/${max} App IDs ${isFull ? '(FULL)' : `(${free} free)`}</option>`;
         }).join("");
 
       updateSlotIndicators();
@@ -2557,12 +2821,12 @@ async function fetchDashboard() {
           return `
             <div class="account-card-item">
               <div class="account-card-top">
-                <span class="account-email">${a.label || '—'}</span>
+                <span class="account-email">${escapeHtml(a.label || '—')}</span>
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                   <span class="badge ${badgeClass}" title="App IDs registered on Apple's developer portal. Free teams may register up to ${max} App IDs; the 3-app limit is only for simultaneously active provisioning profiles.">${used}/${max} App Slots (${free} free)</span>
-                  <button class="btn btn-sm" onclick="downloadSigningCertificate('${a.id}', '${a.label}')" title="Download this account's signing certificate (.p12) for LiveContainer JIT-less mode">🔑 .p12</button>
-                  <button class="btn btn-sm" onclick="pushP12ToPhone('${a.id}', '${a.label}')" title="Send this account's signing certificate (.p12) straight into LiveContainer on your iPhone (JIT-less mode)">📲 Send to phone</button>
-                  <button class="btn btn-sm btn-danger" onclick="deleteAccount('${a.id}', '${a.label}')">&times;</button>
+                  <button class="btn btn-sm" onclick="downloadSigningCertificate('${a.id}', ${inlineArg(a.label)})" title="Download this account's signing certificate (.p12) for LiveContainer JIT-less mode">🔑 .p12</button>
+                  <button class="btn btn-sm" onclick="pushP12ToPhone('${a.id}', ${inlineArg(a.label)})" title="Send this account's signing certificate (.p12) straight into LiveContainer on your iPhone (JIT-less mode)">📲 Send to phone</button>
+                  <button class="btn btn-sm btn-danger" onclick="deleteAccount('${a.id}', ${inlineArg(a.label)})">&times;</button>
                 </div>
               </div>
 
@@ -2572,10 +2836,10 @@ async function fetchDashboard() {
               </div>
 
               <div class="account-meta-line">
-                <span>Team ID: <strong class="mono">${a.team_identifier || 'Pending'}</strong></span>
-                <span>Devices: <strong>${a.registered_device_count || 0} / 100</strong></span>
+                <span>Team ID: <strong class="mono">${escapeHtml(a.team_identifier || 'Pending')}</strong></span>
+                <span>Devices: <strong>${a.registered_device_count || 0}</strong></span>
                 <span>Certificates: <strong>${a.cert_count || 0} Active</strong>${certExpiryByAccount[a.label] ? ` ${daysLeftBadge(certExpiryByAccount[a.label])}` : ''}</span>
-                <span>Status: <strong class="badge ${a.auth_state === 'authenticated' ? 'badge-success' : 'badge-warning'}" style="font-size:10px; padding:2px 6px;">${a.auth_state || 'unknown'}</strong></span>
+                <span>Status: <strong class="badge ${a.auth_state === 'authenticated' ? 'badge-success' : 'badge-warning'}" style="font-size:10px; padding:2px 6px;">${escapeHtml(a.auth_state || 'unknown')}</strong></span>
               </div>
             </div>
           `;
@@ -2588,7 +2852,8 @@ async function fetchDashboard() {
     if (jobsRes.ok) {
       const jobsData = await jobsRes.json();
       const jobsRows = jobsData.rows || [];
-      scan2FA(jobsRows);
+      scan2FA().catch(() => {});
+      renderServiceStatus(jobsRows).catch(() => {});
 
       const jobsList = document.getElementById("jobsList");
       if (jobsRows.length === 0) {
@@ -2597,11 +2862,11 @@ async function fetchDashboard() {
         jobsList.innerHTML = jobsRows.slice(0, 10).map(j => `
           <tr>
             <td class="mono" style="font-size:11px;">${String(j.id).slice(0, 18)}...</td>
-            <td><strong>${j.job_type}</strong></td>
-            <td><span class="badge ${j.state === 'completed' ? 'badge-success' : j.state === 'in_progress' || j.state === 'claimed' ? 'badge-warning' : 'badge-error'}">${j.state}</span></td>
+            <td><strong>${escapeHtml(j.job_type)}</strong></td>
+            <td><span class="badge ${j.state === 'completed' ? 'badge-success' : j.state === 'in_progress' || j.state === 'claimed' ? 'badge-warning' : 'badge-error'}">${escapeHtml(j.state)}</span></td>
             <td>${j.attempt}</td>
             <td>${fmtDate(j.created_at)}</td>
-            <td class="text-muted" style="max-width:280px; overflow:hidden; text-overflow:ellipsis;">${j.error_details || j.error_category || '—'}</td>
+            <td class="text-muted" style="max-width:280px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(j.error_details || j.error_category || '—')}</td>
           </tr>
         `).join("");
       }
@@ -2612,19 +2877,20 @@ async function fetchDashboard() {
     if (refRes.ok) {
       const refData = await refRes.json();
       const refRows = refData.rows || [];
+      renderFirstInstall(refRows);
       const refreshList = document.getElementById("refreshList");
       if (refRows.length === 0) {
         refreshList.innerHTML = `<tr><td colspan="7" class="text-muted" style="text-align:center;">No active deployments</td></tr>`;
       } else {
         refreshList.innerHTML = refRows.map(r => `
           <tr>
-            <td><strong>${r.device_name || 'Device'}</strong></td>
+            <td><strong>${escapeHtml(r.device_name || 'Device')}</strong></td>
             <td>${daysLeftBadge(r.profile_expiry_at)}</td>
             <td>${fmtDate(r.profile_expiry_at)}</td>
             <td>${fmtDate(r.next_refresh_due_at)}</td>
-            <td><span class="badge ${r.last_refresh_result === 'completed' ? 'badge-success' : r.last_refresh_result === 'failed' ? 'badge-error' : 'badge-neutral'}">${r.last_refresh_result || '—'}</span></td>
+            <td><span class="badge ${r.last_refresh_result === 'completed' ? 'badge-success' : r.last_refresh_result === 'failed' ? 'badge-error' : 'badge-neutral'}">${escapeHtml(r.last_refresh_result || '—')}</span></td>
             <td>${fmtDate(r.last_refresh_at)}</td>
-            <td><span class="badge badge-neutral">${r.refresh_job_state || 'idle'}</span></td>
+            <td><span class="badge badge-neutral">${escapeHtml(r.refresh_job_state || 'idle')}</span></td>
           </tr>
         `).join("");
       }
@@ -2644,11 +2910,11 @@ async function fetchDashboard() {
       } else {
         artifactsList.innerHTML = artRows.map(a => `
           <tr>
-            <td><strong>${a.filename || 'app.ipa'}</strong></td>
-            <td class="mono" style="font-size:12px;">${a.bundle_identifier || '—'}</td>
-            <td>${a.version || '—'}</td>
-            <td><span class="badge badge-neutral">${a.platform || 'iPhoneOS'}</span></td>
-            <td><span class="badge ${a.quarantine_state === 'approved' ? 'badge-success' : 'badge-warning'}">${a.quarantine_state}</span></td>
+            <td><strong>${escapeHtml(a.filename || 'app.ipa')}</strong></td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(a.bundle_identifier || '—')}</td>
+            <td>${escapeHtml(a.version || '—')}</td>
+            <td><span class="badge badge-neutral">${escapeHtml(a.platform || 'iPhoneOS')}</span></td>
+            <td><span class="badge ${a.quarantine_state === 'approved' ? 'badge-success' : 'badge-warning'}">${escapeHtml(a.quarantine_state)}</span></td>
             <td class="mono" style="font-size:10px;">${String(a.sha256).slice(0, 16)}...</td>
             <td>
               ${a.quarantine_state !== 'approved' ? `<button class="btn btn-sm" onclick="approveArtifact('${a.id}')">Approve</button>` : `<span class="badge badge-success">Approved</span>`}

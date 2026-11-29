@@ -28,8 +28,11 @@ final class HomeModel {
         return (expiring, entries.filter(\.needsAttention))
     }
 
-    /// A recent Apple-auth sign failure usually means a 2FA code is waiting.
-    var needs2FA: Bool { !authFailures.isEmpty }
+    var signingPrompt: APIClient.SigningPrompt?
+
+    func checkSigningPrompt(session: SessionStore) async {
+        signingPrompt = try? await session.client().signingPrompt()
+    }
 
     func load(session: SessionStore) async {
         loadGen += 1
@@ -80,6 +83,7 @@ struct HomeView: View {
     @State private var twoFACode = ""
     @State private var twoFAMessage: String?
     @State private var successTick = 0
+    @State private var submitting = false
 
     var body: some View {
         NavigationStack {
@@ -100,39 +104,45 @@ struct HomeView: View {
                 .task {
                     await model.load(session: session)
                 }
+                .task {
+                    while !Task.isCancelled {
+                        await model.checkSigningPrompt(session: session)
+                        do { try await Task.sleep(for: .seconds(4)) } catch { break }
+                    }
+                }
                 .sheet(isPresented: $showing2FA) {
                     NavigationStack {
                         Form {
-                            Section("Apple verification code") {
-                                TextField("6-digit code", text: $twoFACode)
-                                    .keyboardType(.numberPad)
-                                    .textContentType(.oneTimeCode)
-                                    .autocorrectionDisabled()
-                                Button("Submit") {
-                                    Task {
-                                        do {
-                                            let client = try session.client()
-                                            try await client.submit2FA(code: twoFACode.trimmingCharacters(in: .whitespaces))
-                                            twoFAMessage = "Code submitted — the pending sign-in will pick it up."
-                                            twoFACode = ""
-                                            successTick += 1
-                                            announce(twoFAMessage ?? "Code submitted.")
-                                            await model.load(session: session)
-                                        } catch {
-                                            twoFAMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                                            announce(twoFAMessage ?? "Submission failed.")
+                            if let prompt = model.signingPrompt {
+                                Section(prompt.method == "sms" ? "Text message" : "Apple verification") {
+                                    if prompt.method != "choose_method" {
+                                        TextField("Six-digit code", text: $twoFACode)
+                                            .keyboardType(.numberPad)
+                                            .textContentType(.oneTimeCode)
+                                            .autocorrectionDisabled()
+                                        Button("Submit code") { respond(prompt, answer: twoFACode) }
+                                            .disabled(twoFACode.count != 6)
+                                        Button("Resend code") { respond(prompt, answer: "r") }
+                                    }
+                                    Button("Use trusted device") { respond(prompt, answer: "d") }
+                                    ForEach(prompt.numbers ?? []) { phone in
+                                        Button("Text number ending in \(phone.lastTwoDigits)") {
+                                            respond(prompt, answer: "p\(phone.id)")
                                         }
                                     }
+                                    Button("Cancel Apple sign-in", role: .destructive) {
+                                        respond(prompt, answer: "cancel")
+                                    }
                                 }
-                                .disabled(twoFACode.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .disabled(submitting)
+                            } else {
+                                Text("Waiting for the signing worker.")
                             }
                             if let twoFAMessage {
-                                Section {
-                                    Text(twoFAMessage).font(.caption).foregroundStyle(.secondary)
-                                }
+                                Section { Text(twoFAMessage).foregroundStyle(.secondary) }
                             }
                         }
-                        .navigationTitle("2FA Code")
+                        .navigationTitle("Apple Verification")
                         .navigationBarTitleDisplayMode(.inline)
                         .sensoryFeedback(.success, trigger: successTick)
                         .toolbar {
@@ -142,6 +152,22 @@ struct HomeView: View {
                         }
                     }
                 }
+        }
+    }
+
+    private func respond(_ prompt: APIClient.SigningPrompt, answer: String) {
+        submitting = true
+        Task {
+            defer { submitting = false }
+            do {
+                try await session.client().submit2FA(prompt: prompt, answer: answer)
+                twoFACode = ""
+                twoFAMessage = "Response sent."
+                successTick += 1
+            } catch {
+                twoFAMessage = error.localizedDescription
+            }
+            await model.checkSigningPrompt(session: session)
         }
     }
 
@@ -157,12 +183,12 @@ struct HomeView: View {
             }
         case .loaded:
             List {
-                if model.needs2FA {
+                if model.signingPrompt != nil {
                     Section {
                         Button {
                             showing2FA = true
                         } label: {
-                            Label("Apple needs verification — enter 2FA code", systemImage: "person.badge.key.fill")
+                            Label("Respond to Apple verification", systemImage: "person.badge.key.fill")
                         }
                         .tint(.orange)
                     }

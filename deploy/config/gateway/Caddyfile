@@ -1,34 +1,20 @@
-# Sidey gateway - Caddy.
-# Internet facing entry point; terminates TLS, proxies to control-plane.
-# The control-plane port is never exposed directly on Oracle.
-#
-# Required: SIDEY_DOMAIN must be set to the public hostname (e.g.
-# sidey.example.com). Caddy obtains an ACME certificate for it automatically.
-# Optional: SIDEY_PUBLIC_EMAIL for ACME expiry alerts.
-
-{
-	email {$SIDEY_PUBLIC_EMAIL}
-}
-
+# Private dashboard and API. Caddy can answer ACME challenges publicly while
+# application traffic uses the LAN or tailnet.
 {$SIDEY_DOMAIN} {
 	encode zstd gzip
 
-	handle /healthz {
-		respond "ok" 200
-	}
-
-	handle {
+	@private remote_ip private_ranges 100.64.0.0/10
+	handle @private {
+		header {
+			Strict-Transport-Security "max-age=31536000"
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "no-referrer"
+		}
 		reverse_proxy control-plane:8080
 	}
-}
-
-# Plaintext port: serve the healthcheck, redirect everything else to HTTPS.
-:80 {
-	handle /healthz {
-		respond "ok" 200
-	}
 
 	handle {
-		redir https://{$SIDEY_DOMAIN}{uri} permanent
+		respond "Sidey is available on the private network." 403
 	}
 }

@@ -61,7 +61,7 @@ func (s *Server) queryTable(w http.ResponseWriter, r *http.Request, sql string, 
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	s.queryTable(w, r, `
-		SELECT id, name, architecture, operating_system, software_version,
+		SELECT id, name, role, architecture, operating_system, software_version,
 		       tailnet_identity, connection_state, last_heartbeat_at,
 		       capabilities, enrolled_at
 		FROM agents ORDER BY created_at`)
@@ -122,12 +122,19 @@ func (s *Server) handleListRefresh(w http.ResponseWriter, r *http.Request) {
 	s.queryTable(w, r, `
 		SELECT d.device_name, d.udid, a.name AS agent_name,
 		       dep.id AS deployment_id,
+		       COALESCE(dep.refresh_policy->'auto_update' = 'true'::jsonb, false) AS auto_update,
+		       COALESCE(github.repository, '') AS github_repository,
+		       COALESCE(github.asset_pattern, '') AS github_asset_pattern,
+		       COALESCE(suggestion.repository, '') AS catalog_github_repository,
+		       COALESCE(suggestion.asset_pattern, '') AS catalog_github_asset_pattern,
+		       github.last_checked_at AS github_last_checked_at,
+		       COALESCE(github.last_error, '') AS github_last_error,
 		       ir.provisioning_expiry_at AS profile_expiry_at,
 		       dep.next_refresh_due_at,
 		       dep.last_refresh_at, dep.last_refresh_result, dep.last_refresh_error,
 		       j.state AS refresh_job_state, j.attempt, j.error_category,
 		       j.error_details AS job_error, j.updated_at AS job_updated_at,
-		       COALESCE(last_install.artifact_id, '') AS artifact_id,
+		       COALESCE(installed.source_artifact_id::text, '') AS artifact_id,
 		       COALESCE(app.filename, '') AS app_name,
 		       COALESCE(app.bundle_identifier, '') AS bundle_identifier,
 		       COALESCE(sign_child.state, '') AS sign_state,
@@ -139,29 +146,17 @@ func (s *Server) handleListRefresh(w http.ResponseWriter, r *http.Request) {
 		JOIN devices d ON d.id = dep.device_id
 		JOIN installation_records ir ON ir.deployment_id = dep.id
 		LEFT JOIN agents a ON a.id = d.agent_id
+		LEFT JOIN github_update_sources github ON github.deployment_id = dep.id
+		LEFT JOIN catalog_github_update_suggestions suggestion ON suggestion.deployment_id = dep.id
 		LEFT JOIN LATERAL (
 			SELECT j.id, j.state, j.attempt, j.error_category, j.error_details, j.updated_at
 			FROM jobs j
 			WHERE j.device_id = dep.device_id AND j.job_type = 'refresh'
+			  AND j.parameters->>'deployment_id' = dep.id::text
 			ORDER BY j.created_at DESC LIMIT 1
 		) j ON true
-		LEFT JOIN LATERAL (
-			SELECT COALESCE(sa.source_artifact_id::text, j.parameters->>'artifact_id') AS artifact_id
-			FROM jobs j
-			LEFT JOIN signed_artifacts sa ON sa.id = NULLIF(j.parameters->>'artifact_id', '')::uuid
-			WHERE j.device_id = dep.device_id AND j.job_type = 'install'
-			  AND j.state = 'completed'
-			ORDER BY j.created_at DESC LIMIT 1
-		) last_install ON true
-		LEFT JOIN LATERAL (
-			SELECT a.filename, a.bundle_identifier
-			FROM artifacts a
-			WHERE a.id = NULLIF(last_install.artifact_id, '')::uuid
-			   OR a.id = (
-				SELECT sa.source_artifact_id FROM signed_artifacts sa
-				WHERE sa.id = NULLIF(last_install.artifact_id, '')::uuid
-			)
-		) app ON true
+		LEFT JOIN signed_artifacts installed ON installed.id = ir.signed_artifact_id
+		LEFT JOIN artifacts app ON app.id = installed.source_artifact_id
 		LEFT JOIN LATERAL (
 			SELECT j2.state
 			FROM jobs j2

@@ -21,6 +21,13 @@ enum APIError: Error, LocalizedError {
 /// Thin async client over the Sidey control-plane API. The server is the
 /// authority; unknown JSON fields are ignored so the app tolerates
 /// server-side additions (mobile API contract).
+private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+    ) async -> URLRequest? { nil }
+}
+
 struct APIClient: Sendable {
     let baseURL: URL
     let token: String
@@ -42,7 +49,7 @@ struct APIClient: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await session.data(for: req, delegate: RejectRedirects())
         } catch let e as URLError {
             throw APIError.network(e)
         }
@@ -98,7 +105,7 @@ struct APIClient: Sendable {
         }
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await session.data(for: req, delegate: RejectRedirects())
         } catch let e as URLError {
             throw APIError.network(e)
         }
@@ -127,10 +134,31 @@ struct APIClient: Sendable {
         try await post("/api/v1/admin/refresh", body: ["deployment_id": deploymentID])
     }
 
-    /// Submits an Apple 2FA verification code for a pending sign-in.
-    func submit2FA(code: String) async throws {
-        try await post("/api/v1/admin/apple-accounts/2fa-code", body: ["two_factor_code": code])
+    struct SigningPrompt: Decodable, Identifiable {
+        struct Phone: Decodable, Identifiable {
+            let id: Int
+            let lastTwoDigits: String
+        }
+
+        let id: String
+        let jobId: String
+        let method: String
+        let numbers: [Phone]?
     }
+
+    func signingPrompt() async throws -> SigningPrompt? {
+        struct Response: Decodable { let prompts: [SigningPrompt] }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Response.self, from: await get("/api/v1/admin/apple-accounts/2fa-prompts")).prompts.first
+    }
+
+    func submit2FA(prompt: SigningPrompt, answer: String) async throws {
+        try await post("/api/v1/admin/apple-accounts/2fa-code", body: [
+            "job_id": prompt.jobId, "prompt_id": prompt.id, "two_factor_code": answer,
+        ])
+    }
+
 
     func storeApps() async throws -> [StoreApp] {
         try JSONDecoder().decode(StoreAppsResponse.self, from: await get("/api/v1/admin/store/apps")).apps
@@ -176,7 +204,7 @@ struct APIClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(Req(name: name, downloadURL: downloadURL, deviceID: deviceID, mode: mode))
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await session.data(for: req, delegate: RejectRedirects())
         guard let http = resp as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             if code == 401 { throw APIError.unauthorized }
@@ -195,7 +223,7 @@ struct APIClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["state": "approved"])
-        let (_, resp) = try await session.data(for: req)
+        let (_, resp) = try await session.data(for: req, delegate: RejectRedirects())
         guard let http = resp as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
             throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "approve failed")
         }
@@ -212,7 +240,7 @@ struct APIClient: Sendable {
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (_, resp) = try await session.data(for: req)
+        let (_, resp) = try await session.data(for: req, delegate: RejectRedirects())
         guard let http = resp as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
             throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "unwatch failed")
         }
@@ -231,7 +259,7 @@ struct APIClient: Sendable {
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (respData, resp) = try await session.upload(for: req, fromFile: fileURL)
+        let (respData, resp) = try await session.upload(for: req, fromFile: fileURL, delegate: RejectRedirects())
         guard let http = resp as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
             throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "upload failed")
         }
@@ -265,27 +293,18 @@ struct APIClient: Sendable {
         }
     }
 
-    /// One-tap enrollment (Phase 6). Unauthenticated; the server gates by
-    /// source network. Throws `.http(404)` on legacy servers and
-    /// `.http(403)` when the server refuses automatic enrollment.
-    static func enroll(
-        baseURL: URL, deviceName: String, appVersion: String,
-        session: URLSession = .shared
-    ) async throws -> (token: String, deviceID: String?) {
-        guard let url = URL(string: "/api/v1/devices/enroll", relativeTo: baseURL) else {
-            throw APIError.decoding("url")
+    static func enroll(baseURL: URL, code: String, session: URLSession = .shared) async throws -> String {
+        guard baseURL.scheme == "https",
+              let url = URL(string: "/api/v1/devices/enroll", relativeTo: baseURL) else {
+            throw APIError.decoding("HTTPS pairing URL")
         }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "device_name": deviceName,
-            "platform": "ios",
-            "app_version": appVersion,
-        ])
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["code": code])
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await session.data(for: req, delegate: RejectRedirects())
         } catch let e as URLError {
             throw APIError.network(e)
         }
@@ -303,6 +322,6 @@ struct APIClient: Sendable {
         else {
             throw APIError.decoding("enroll")
         }
-        return (decoded.token, decoded.deviceID)
+        return decoded.token
     }
 }

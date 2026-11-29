@@ -3,3 +3,5 @@ third_party/isideload/target/
 deploy/.env
 .git/
 docs/
+deploy/secrets/
+dist/

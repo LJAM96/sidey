@@ -111,11 +111,11 @@ type Job struct {
 	ParentJobID *uuid.UUID `json:"parent_job_id,omitempty"`
 	// Purpose names the workflow that created the job: deploy, refresh,
 	// manual_refresh, update. NULL for standalone jobs.
-	Purpose        *string        `json:"purpose,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
-	StartedAt      *time.Time     `json:"started_at"`
-	CompletedAt    *time.Time     `json:"completed_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	Purpose     *string    `json:"purpose,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	StartedAt   *time.Time `json:"started_at"`
+	CompletedAt *time.Time `json:"completed_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // CreateRequest describes a new job.
@@ -429,6 +429,7 @@ func (s *Service) Claim(ctx context.Context, agentID uuid.UUID, deviceIDs []uuid
 			 FROM jobs
 			 WHERE device_id IS NULL AND state = $1
 			   AND (retry_at IS NULL OR retry_at <= now())
+			  AND (job_type <> 'install' OR parent_job_id IS NULL)
 			   AND job_type = ANY($2)
 			 ORDER BY created_at, id
 			 LIMIT 1
@@ -546,6 +547,7 @@ func (s *Service) Claim(ctx context.Context, agentID uuid.UUID, deviceIDs []uuid
 			FROM jobs
 			WHERE device_id = $1 AND state = $2
 			  AND (retry_at IS NULL OR retry_at <= now())
+			  AND (job_type <> 'install' OR parent_job_id IS NULL)
 			  AND (job_type <> $3 OR $4::text[] IS NOT NULL)
 			  AND ($4::text[] IS NULL OR job_type = ANY($4))
 			ORDER BY created_at, id
@@ -663,6 +665,9 @@ func (s *Service) Update(ctx context.Context, agentID, jobID uuid.UUID, req Upda
 	if err != nil {
 		return nil, err
 	}
+	if err := s.recordDirectInstall(ctx, tx, &updated); err != nil {
+		return nil, err
+	}
 	if err := s.applyRefreshOutcome(ctx, tx, &updated, req); err != nil {
 		return nil, err
 	}
@@ -726,26 +731,28 @@ func (s *Service) applyRefreshOutcome(ctx context.Context, tx pgx.Tx, job *Job, 
 		// Legacy results without the ids keep the previous record linkage
 		// untouched (only expiry advances).
 		if signedID != nil {
-			// Rollback record: the previously installed derivative becomes
-			// the rollback candidate whenever the installed artifact
-			// changes (version upgrade or fresh re-sign alike: it is the
-			// last known good install for this deployment).
-			var prevSigned *uuid.UUID
-			_ = tx.QueryRow(ctx, `SELECT signed_artifact_id FROM installation_records WHERE deployment_id = $1`,
-				params.DeploymentID).Scan(&prevSigned)
-			if prevSigned != nil && *prevSigned != *signedID {
-				if _, err := tx.Exec(ctx, `UPDATE deployments SET rollback_artifact_id = $2 WHERE id = $1`,
-					params.DeploymentID, prevSigned); err != nil {
-					return err
-				}
+			// Rollback references the previous source IPA, which can be
+			// signed again even after its previous provisioning profile expires.
+			if _, err := tx.Exec(ctx, `
+				UPDATE deployments dep
+				SET rollback_artifact_id = previous.source_artifact_id
+				FROM installation_records ir
+				JOIN signed_artifacts previous ON previous.id = ir.signed_artifact_id
+				JOIN signed_artifacts next ON next.id = $2
+				WHERE dep.id = $1 AND ir.deployment_id = dep.id
+				  AND previous.source_artifact_id <> next.source_artifact_id`,
+				params.DeploymentID, signedID); err != nil {
+				return err
 			}
 			if _, err := tx.Exec(ctx, `
-				UPDATE installation_records SET
-					provisioning_expiry_at = $2,
-					verified_at = now(),
-					signed_artifact_id = $3,
-					install_job_id = $4
-				WHERE deployment_id = $1`, params.DeploymentID, newExpiry, signedID, installID); err != nil {
+				UPDATE installation_records ir SET
+					provisioning_expiry_at = $2, verified_at = now(),
+					signed_artifact_id = sa.id, install_job_id = $4,
+					installed_version = a.version, installed_build = a.build_number,
+					installed_bundle_identifier = sa.signed_bundle_identifier
+				FROM signed_artifacts sa JOIN artifacts a ON a.id = sa.source_artifact_id
+				WHERE ir.deployment_id = $1 AND sa.id = $3`,
+				params.DeploymentID, newExpiry, signedID, installID); err != nil {
 				return err
 			}
 		} else if _, err := tx.Exec(ctx, `

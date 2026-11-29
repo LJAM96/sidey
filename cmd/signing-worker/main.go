@@ -31,6 +31,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,7 +39,6 @@ const (
 	claimPollSeconds    = 30
 	heartbeatSeconds    = 60
 	jobTimeout          = 900 * time.Second
-	maxErrorDetails     = 2000
 	defaultMachineName  = "isideload-minimal"
 	defaultStateRuntime = "/run/sidey/signing-state"
 	defaultStateVolume  = "/var/lib/sidey/signing-worker"
@@ -69,7 +69,9 @@ type config struct {
 	appleID       string
 	applePassword string
 	enrolToken    string
-	codeFile      string
+	promptDir     string
+	providers     []string
+	clientProfile string
 }
 
 func envOr(key, fallback string) string {
@@ -94,7 +96,16 @@ func main() {
 		appleID:       os.Getenv("SIDEY_APPLE_ID"),
 		applePassword: os.Getenv("SIDEY_APPLE_MAIN_PASSWORD"),
 		enrolToken:    os.Getenv("SIDEY_ENROLMENT_TOKEN"),
-		codeFile:      envOr("SIDEY_2FA_CODE_FILE", "/tmp/opencode/2fa-code.txt"),
+		promptDir:     envOr("SIDEY_SIGNING_PROMPT_DIR", "/run/sidey/apple-prompts"),
+		clientProfile: envOr("SIDEY_ANISETTE_CLIENT_PROFILE", "iloader-2.4.2"),
+	}
+	var err error
+	cfg.providers, err = configuredProviders(cfg.anisetteURL, os.Getenv("SIDEY_ANISETTE_FALLBACK_URLS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if cfg.clientProfile != "iloader-2.4.2" && cfg.clientProfile != "october" && cfg.clientProfile != "provider" {
+		log.Fatal("invalid SIDEY_ANISETTE_CLIENT_PROFILE")
 	}
 	// Optional credentials: env vars take precedence; fall back to the
 	// compose-mounted secret, then a credentials file in the state dir.
@@ -132,8 +143,11 @@ func main() {
 	log.Printf("signing-worker %s ready (polling every %ds)", agentID, claimPollSeconds)
 	appleGate = newAppleGuard(cfg.agentStateDir)
 	lastSkipReason := ""
+	appleStatus.Store("")
 	for {
-		if ok, reason := appleGate.allow(); !ok {
+		ok, reason := appleGate.allow()
+		appleStatus.Store(reason)
+		if !ok {
 			if reason != lastSkipReason {
 				log.Printf("skipping Apple job claim: %s", reason)
 				lastSkipReason = reason
@@ -234,8 +248,11 @@ func ensureAgent(cfg config, name string) (key, id string, err error) {
 	return out.APIKey, out.AgentID, nil
 }
 
+var appleStatus atomic.Value
+
 func heartbeat(cfg config, agentKey string) {
-	body, _ := json.Marshal(map[string]any{"capabilities": map[string]any{"signing": true}})
+	detail, _ := appleStatus.Load().(string)
+	body, _ := json.Marshal(map[string]any{"capabilities": map[string]any{"signing": true, "apple_pause_reason": detail}})
 	req, err := http.NewRequest("POST", cfg.controlPlane+"/api/v1/agents/me/heartbeat", bytes.NewReader(body))
 	if err != nil {
 		return
@@ -371,25 +388,12 @@ type exportP12Params struct {
 // an error. Callers fail the job when this returns empty.
 func getCredentials(cfg config, requestedAppleID string) (appleID, applePassword string) {
 	accounts := make(map[string]string)
-	accountsPaths := []string{
-		filepath.Join(cfg.agentStateDir, "accounts.json"),
-		"/run/sidey/accounts.json",
-		"/var/lib/sidey/signing-worker/accounts.json",
-	}
-	for _, p := range accountsPaths {
-		if data, err := os.ReadFile(p); err == nil {
-			parsed := make(map[string]string)
-			if err := json.Unmarshal(data, &parsed); err == nil {
-				for id, pass := range parsed {
-					if id != "" && pass != "" {
-						accounts[id] = pass
-					}
-				}
-			}
-		}
+	path := filepath.Join(cfg.agentStateDir, "accounts.json")
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &accounts)
 	}
 	if requestedAppleID != "" {
-		if pass, ok := accounts[requestedAppleID]; ok {
+		if pass := accounts[requestedAppleID]; pass != "" {
 			return requestedAppleID, pass
 		}
 		if requestedAppleID == cfg.appleID && cfg.applePassword != "" {
@@ -398,6 +402,9 @@ func getCredentials(cfg config, requestedAppleID string) (appleID, applePassword
 		return "", ""
 	}
 	if cfg.appleID != "" && cfg.applePassword != "" {
+		if pass := accounts[cfg.appleID]; pass != "" {
+			return cfg.appleID, pass
+		}
 		return cfg.appleID, cfg.applePassword
 	}
 	if len(accounts) == 1 {
@@ -442,6 +449,18 @@ func claimAndRun(cfg config, agentKey string) {
 }
 
 func dispatchJob(cfg config, agentKey, jobID, jobType string, deviceID *string, rawParams json.RawMessage) {
+	provider, err := availableProvider(cfg.providers)
+	if err != nil {
+		postJobStatus(cfg, agentKey, jobID, "failed", nil, "network", "No configured anisette provider is reachable. Check the provider settings and retry.", nil)
+		return
+	}
+	cfg.anisetteURL = provider
+	cfg.promptDir = filepath.Join(cfg.promptDir, jobID)
+	if err := os.MkdirAll(cfg.promptDir, 0o700); err != nil {
+		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", "Could not create Apple verification prompt directory.", nil)
+		return
+	}
+	defer os.RemoveAll(cfg.promptDir)
 	switch jobType {
 	case "sign":
 		runSignJob(cfg, agentKey, jobID, deviceID, rawParams)
@@ -584,10 +603,8 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 				details = signResult.Error
 			}
 		}
-		if len(details) > maxErrorDetails {
-			details = details[:maxErrorDetails]
-		}
-		appleGate.noteRun(false, category == "auth")
+		category, details = publicSigningFailure(category, details)
+		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
 		// State may have been updated (anisette) even on failure.
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
@@ -622,17 +639,17 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 	}
 
 	result := map[string]any{
-		"signed_artifact_id":       signedID,
-		"signed_ipa_sha256":        signResult.SignedIPASha256,
-		"profile_expiry_at":        signResult.ProfileExpiryAt,
-		"cert_serial":              signResult.CertSerial,
-		"team_id":                  signResult.TeamID,
-		"bundle_identifier":        signResult.BundleIdentifier,
-		"signed_bundle_identifier": signResult.SignedBundleIdentifier,
-		"version":                  signResult.Version,
-		"device_count":             signResult.DeviceCount,
-		"app_id_count":             signResult.AppIDCount,
-		"app_id_max_quantity":      signResult.AppIDMaxQuantity,
+		"signed_artifact_id":        signedID,
+		"signed_ipa_sha256":         signResult.SignedIPASha256,
+		"profile_expiry_at":         signResult.ProfileExpiryAt,
+		"cert_serial":               signResult.CertSerial,
+		"team_id":                   signResult.TeamID,
+		"bundle_identifier":         signResult.BundleIdentifier,
+		"signed_bundle_identifier":  signResult.SignedBundleIdentifier,
+		"version":                   signResult.Version,
+		"device_count":              signResult.DeviceCount,
+		"app_id_count":              signResult.AppIDCount,
+		"app_id_max_quantity":       signResult.AppIDMaxQuantity,
 		"app_id_available_quantity": signResult.AppIDAvailableQuantity,
 	}
 	postJobStatus(cfg, agentKey, jobID, "completed", nil, "", "", result)
@@ -696,10 +713,8 @@ func runExportP12Job(cfg config, agentKey, jobID string, rawParams json.RawMessa
 		if result != nil && result.Error != "" {
 			details = result.Error
 		}
-		if len(details) > maxErrorDetails {
-			details = details[:maxErrorDetails]
-		}
-		appleGate.noteRun(false, category == "auth")
+		category, details = publicSigningFailure(category, details)
+		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
 		return
@@ -752,14 +767,14 @@ type appIDsApp struct {
 }
 
 type appIDsResult struct {
-	Status             string       `json:"status"`
-	Mode               string       `json:"mode"`
-	Deleted            []string     `json:"deleted"`
-	AppIDs             []appIDsApp  `json:"app_ids"`
-	MaxQuantity        *int64       `json:"max_quantity"`
-	AvailableQuantity  *int64       `json:"available_quantity"`
-	Error              string       `json:"error"`
-	Category           string       `json:"category"`
+	Status            string      `json:"status"`
+	Mode              string      `json:"mode"`
+	Deleted           []string    `json:"deleted"`
+	AppIDs            []appIDsApp `json:"app_ids"`
+	MaxQuantity       *int64      `json:"max_quantity"`
+	AvailableQuantity *int64      `json:"available_quantity"`
+	Error             string      `json:"error"`
+	Category          string      `json:"category"`
 }
 
 func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage) {
@@ -811,10 +826,8 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 		if result != nil && result.Error != "" {
 			details = result.Error
 		}
-		if len(details) > maxErrorDetails {
-			details = details[:maxErrorDetails]
-		}
-		appleGate.noteRun(false, category == "auth")
+		category, details = publicSigningFailure(category, details)
+		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
 		return
@@ -824,11 +837,11 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 	appleGate.noteRun(true, false)
 
 	summary := map[string]any{
-		"mode":                result.Mode,
-		"deleted":             result.Deleted,
-		"app_ids":             result.AppIDs,
-		"max_quantity":        result.MaxQuantity,
-		"available_quantity":  result.AvailableQuantity,
+		"mode":               result.Mode,
+		"deleted":            result.Deleted,
+		"app_ids":            result.AppIDs,
+		"max_quantity":       result.MaxQuantity,
+		"available_quantity": result.AvailableQuantity,
 	}
 	postJobStatus(cfg, agentKey, jobID, "completed", nil, "", "", summary)
 }
@@ -841,7 +854,8 @@ func runAppIDs(cfg config, appleID, applePassword string, action string, appIDs 
 		"SIDEY_APPLE_MAIN_PASSWORD="+applePassword,
 		"SIDEY_ISIDELOAD_STATE="+cfg.stateRuntime,
 		"ANISETTE_URL="+cfg.anisetteURL,
-		"SIGNONLY_2FA_CODE_FILE="+cfg.codeFile,
+		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
+		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -873,7 +887,8 @@ func runAppIDs(cfg config, appleID, applePassword string, action string, appIDs 
 		}
 		return res, nil
 	case <-time.After(jobTimeout):
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		<-done
 		return &appIDsResult{Category: "timeout"}, errors.New("appids timed out")
 	}
 }
@@ -893,7 +908,8 @@ func runP12export(cfg config, appleID, applePassword, machineName, outputP12 str
 		"SIDEY_ISIDELOAD_STATE="+cfg.stateRuntime,
 		"ANISETTE_URL="+cfg.anisetteURL,
 		"MACHINE_NAME="+machineName,
-		"SIGNONLY_2FA_CODE_FILE="+cfg.codeFile,
+		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
+		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -925,7 +941,8 @@ func runP12export(cfg config, appleID, applePassword, machineName, outputP12 str
 		}
 		return res, nil
 	case <-time.After(jobTimeout):
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		<-done
 		return &p12exportResult{Category: "timeout"}, errors.New("p12export timed out")
 	}
 }
@@ -999,7 +1016,8 @@ func runSignonly(cfg config, workDir, sourceIPA, signedIPA, machineName, deviceU
 		"DEVICE_UDID="+deviceUDID,
 		"DEVICE_NAME="+deviceName,
 		"DEVICE_TYPE="+deviceType,
-		"SIGNONLY_2FA_CODE_FILE="+cfg.codeFile,
+		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
+		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
 	)
 	if sourceURL != "" {
 		cmd.Env = append(cmd.Env, "SIDEY_SOURCE_URL="+sourceURL)
@@ -1027,7 +1045,8 @@ func runSignonly(cfg config, workDir, sourceIPA, signedIPA, machineName, deviceU
 			return res, fmt.Errorf("signonly failed: %s", res.Error)
 		}
 	case <-time.After(jobTimeout):
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		<-done
 		return &signonlyResult{Category: "timeout"}, errors.New("signonly timed out")
 	}
 
@@ -1117,7 +1136,17 @@ func encryptFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(dst, append(nonce, sealed...), 0o600)
+	temp, err := os.CreateTemp(filepath.Dir(dst), ".signing-state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	_, writeErr := temp.Write(append(nonce, sealed...))
+	closeErr := temp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), dst)
 }
 
 func decryptFile(src, dst string) error {
@@ -1198,7 +1227,7 @@ func decryptState(stateDir, runtimeDir string) error {
 		return nil // nothing imported yet: signonly will create fresh state
 	}
 	err := filepath.Walk(base, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || info.IsDir() || strings.HasPrefix(info.Name(), ".signing-state-") {
 			return err
 		}
 		rel, err := filepath.Rel(base, path)
@@ -1310,7 +1339,7 @@ func serveHealthz() {
 		w.Write([]byte("ok"))
 	})
 	port := envOr("PORT", "8090")
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	if err := http.ListenAndServe("127.0.0.1:"+port, mux); err != nil {
 		log.Printf("healthz server: %v", err)
 	}
 }

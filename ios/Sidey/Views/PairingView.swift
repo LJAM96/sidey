@@ -2,21 +2,29 @@ import SwiftUI
 import UIKit
 import VisionKit
 
-/// Pairing payload shown by the dashboard: {"v":1,"url":"…","token":"…"}.
-/// A bare token string is also accepted (server URL taken from Settings).
+/// The dashboard issues version 2 pairing codes. Version 1 payloads carry a previously issued token.
 struct PairingPayload {
     let url: String?
     let token: String
+    var isCode = false
 
     static func parse(_ string: String) -> PairingPayload? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let data = trimmed.data(using: .utf8),
-           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let token = dict["token"] as? String, !token.isEmpty {
-            return PairingPayload(url: dict["url"] as? String, token: token)
+        if trimmed.hasPrefix("{") {
+            guard let data = trimmed.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            if dict["v"] as? Int == 2, let code = dict["code"] as? String, !code.isEmpty {
+                return PairingPayload(url: dict["url"] as? String, token: code, isCode: true)
+            }
+            if let token = dict["token"] as? String, !token.isEmpty {
+                return PairingPayload(url: dict["url"] as? String, token: token)
+            }
+            return nil
         }
         return PairingPayload(url: nil, token: trimmed)
+
     }
 }
 
@@ -27,10 +35,11 @@ struct PairingView: View {
     @State private var urlField = ""
     @State private var tokenField = ""
     @State private var showToken = false
+    @State private var useIssuedToken = false
     @State private var error: String?
     @State private var scanning = false
     @State private var successTick = 0
-    @State private var connectingID: String?
+    @State private var pairing = false
 
     /// Camera scanning is unavailable on some devices (and when denied);
     /// the manual form below is always the fallback.
@@ -64,7 +73,8 @@ struct PairingView: View {
                 }
                 ForEach(discovery.found) { server in
                     Button {
-                        connect(server)
+                        urlField = "https://" + server.host
+                        error = nil
                     } label: {
                         LabeledContent {
                             badge(for: server)
@@ -75,16 +85,17 @@ struct PairingView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .disabled(connectingID != nil)
+                    .disabled(pairing)
                     .accessibilityLabel("Connect to \(server.name) at \(server.displayHost)")
                     .accessibilityHint(badgeHint(for: server))
                 }
-                if connectingID != nil {
+                if pairing {
                     ProgressView("Pairing…")
                         .accessibilityLabel("Pairing in progress")
                 }
             }
             Section("Manual entry") {
+                Toggle("Use existing device token", isOn: $useIssuedToken)
                 TextField("Server URL", text: $urlField)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
@@ -92,22 +103,26 @@ struct PairingView: View {
                     .accessibilityLabel("Server URL")
                 Group {
                     if showToken {
-                        TextField("Device token", text: $tokenField)
+                        TextField("Pairing code or token", text: $tokenField)
                     } else {
-                        SecureField("Device token", text: $tokenField)
+                        SecureField("Pairing code or token", text: $tokenField)
                     }
                 }
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
-                .accessibilityLabel("Device token")
+                .accessibilityLabel("Pairing code or token")
                 Button(showToken ? "Hide Token" : "Show Token") {
                     showToken.toggle()
                 }
                 .font(.callout)
                 Button("Save Pairing") {
-                    save(url: urlField, token: tokenField)
+                    guard let payload = PairingPayload.parse(tokenField) else {
+                        fail("Enter a pairing code from the web dashboard.")
+                        return
+                    }
+                    save(url: payload.url ?? urlField, token: payload.token, redeem: payload.isCode || (payload.url == nil && !useIssuedToken))
                 }
-                .disabled(urlField.isEmpty || tokenField.isEmpty)
+                .disabled(tokenField.isEmpty || pairing)
             }
             if let error {
                 Section {
@@ -129,7 +144,7 @@ struct PairingView: View {
                         announce(error ?? "Invalid code.")
                         return
                     }
-                    save(url: payload.url ?? urlField, token: payload.token)
+                    save(url: payload.url ?? urlField, token: payload.token, redeem: payload.isCode)
                 }
                 .navigationTitle("Scan QR Code")
                 .navigationBarTitleDisplayMode(.inline)
@@ -162,9 +177,6 @@ struct PairingView: View {
         }
     }
 
-    /// Known = paired with this server ID before (silent re-attach is
-    /// safe); Unverified = legacy server with no identity to pin; New =
-    /// first contact, one tap enrolls after the operator sees it here.
     private func badgeKind(for server: FoundServer) -> String {
         if server.serverID == nil { return "Unverified" }
         return session.isKnownServer(id: server.serverID) ? "Known" : "New"
@@ -181,47 +193,9 @@ struct PairingView: View {
 
     private func badgeHint(for server: FoundServer) -> String {
         switch badgeKind(for: server) {
-        case "Known": return "Previously paired server. Connects immediately."
+        case "Known": return "Previously paired server. Fills the server address."
         case "Unverified": return "Older server without identity. Manual pairing may be needed."
-        default: return "New server. One tap pairs this phone."
-        }
-    }
-
-    /// One-tap pairing: the server mints a scoped device token for this
-    /// phone (source-gated server-side). Legacy servers answer 404 and
-    /// fall back to manual entry.
-    private func connect(_ server: FoundServer) {
-        error = nil
-        connectingID = server.id
-        announce("Pairing with \(server.name).")
-        Task {
-            defer { connectingID = nil }
-            guard let url = server.url else {
-                fail("That server address is not valid.")
-                return
-            }
-            do {
-                let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-                let (token, _) = try await APIClient.enroll(
-                    baseURL: url,
-                    deviceName: UIDevice.current.name,
-                    appVersion: appVersion
-                )
-                session.save(urlString: url.absoluteString, token: token)
-                await session.checkConnection()
-                if case .online = session.connection {
-                    successTick += 1
-                    dismiss()
-                } else {
-                    fail("Paired, but the server did not answer. Check the URL and try again.")
-                }
-            } catch APIError.http(let code, _) where code == 404 {
-                fail("That server is too old for one-tap pairing — enter the details manually below.")
-            } catch APIError.http(_, let message) {
-                fail("The server refused automatic pairing (\(message)). Pair with a dashboard token instead.")
-            } catch {
-                fail("Could not reach that server. Check the network and try again.")
-            }
+        default: return "New server. Get a pairing code from its dashboard."
         }
     }
 
@@ -232,23 +206,31 @@ struct PairingView: View {
         announce(message)
     }
 
-    private func save(url: String, token: String) {
+    private func save(url: String, token: String, redeem: Bool) {
+        guard !pairing else { return }
         error = nil
-        guard !url.trimmingCharacters(in: .whitespaces).isEmpty, !token.isEmpty else {
-            fail("Both a server URL and a token are required.")
+        guard let endpoint = SessionStore.secureServerURL(url), !token.isEmpty else {
+            fail("Enter the HTTPS server URL and a pairing code from its dashboard.")
             return
         }
-        session.save(urlString: url, token: token)
+        pairing = true
         Task {
-            await session.checkConnection()
-            if case .online = session.connection {
+            defer { pairing = false }
+            do {
+                let credential = redeem
+                    ? try await APIClient.enroll(baseURL: endpoint, code: token)
+                    : token
+                _ = try await APIClient(baseURL: endpoint, token: credential).devices()
+                session.save(urlString: endpoint.absoluteString, token: credential)
+                await session.checkConnection()
                 successTick += 1
                 dismiss()
-            } else {
-                fail("Saved, but the server did not answer. Check the URL and try again.")
+            } catch {
+                fail(error.localizedDescription)
             }
         }
     }
+
 }
 
 struct QRScannerView: UIViewControllerRepresentable {

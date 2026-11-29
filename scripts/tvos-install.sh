@@ -69,6 +69,15 @@ PY
 )"
 echo "bundle id: $BUNDLE_ID"
 
+# Confirm the paired TV is reachable and has the expected identity before signing.
+# shellcheck source=scripts/tvos-lib.sh
+. "$SCRIPT_DIR/tvos-lib.sh"
+tvos_tunnel_ensure
+tvos_tunnel_wait
+
+WIRELESS_BIN="${SIDEY_WIRELESS_BIN:-$REPO_DIR/third_party/isideload/target/release/wireless}"
+RSD_ADDR="$RSD_ADDR" RSD_PORT="$RSD_PORT" DEVICE_UDID="$DEVICE_UDID" timeout 12 "$WIRELESS_BIN" probe
+
 # 1. Patch the IPA for tvOS.
 "$VENV_PY" "$SCRIPT_DIR/tvos-patch-ipa.py" "$IPA_PATH" "$IO_DIR/patched.ipa"
 
@@ -79,12 +88,6 @@ export SIDEY_TVOS_IO_DIR="$IO_DIR"
 plumesign sign --apple-id --udid "$DEVICE_UDID" -u "$SIDEY_APPLE_ID" \
     -p "$IO_DIR/patched.ipa" -o "$IO_DIR/signed.ipa" \
     --output-provision "$IO_DIR/embedded.mobileprovision"
-
-# 3. Ensure the tunnel is up and wait for a live RSD listener.
-# shellcheck source=scripts/tvos-lib.sh
-. "$SCRIPT_DIR/tvos-lib.sh"
-tvos_tunnel_ensure
-tvos_tunnel_wait
 
 # 4. Install (or upgrade/refresh) over the tunnel (unprivileged).
 REFRESH_ARGS=()

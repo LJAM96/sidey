@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,42 +68,10 @@ func (s *Server) handleManageAppIDs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"job_id":  job.ID,
-		"state":   job.State,
+		"job_id":   job.ID,
+		"state":    job.State,
 		"job_type": job.JobType,
 	})
-}
-
-// handleSubmit2FACode stores a verification code for the signing worker's
-// next 2FA prompt. GUI-only flow: the dashboard shows the code field whenever
-// a signing/refresh job reports an auth error, and the user pastes the code
-// from their phone without re-entering credentials.
-func (s *Server) handleSubmit2FACode(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		TwoFactorCode string `json:"two_factor_code"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	req.TwoFactorCode = strings.TrimSpace(req.TwoFactorCode)
-	if req.TwoFactorCode == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "two_factor_code is required"})
-		return
-	}
-	codePaths := []string{
-		"/tmp/opencode/2fa-code.txt",
-		"/var/lib/sidey/signing-worker/2fa-code.txt",
-		"/run/sidey/signing-state/2fa-code.txt",
-	}
-	for _, cp := range codePaths {
-		if dir := filepath.Dir(cp); dir != "" {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		_ = os.WriteFile(cp, []byte(req.TwoFactorCode+"\n"), 0o644)
-	}
-	s.audit.Record(r.Context(), "admin", "apple_account.2fa_submitted")
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
 // handleUpdateAppleCredentials saves Apple credentials for the signing worker
@@ -114,68 +83,29 @@ func (s *Server) handleUpdateAppleCredentials(w http.ResponseWriter, r *http.Req
 		return
 	}
 	req.AppleID = strings.TrimSpace(req.AppleID)
-	req.ApplePassword = strings.TrimSpace(req.ApplePassword)
-	req.TwoFactorCode = strings.TrimSpace(req.TwoFactorCode)
 
-	if req.AppleID == "" || req.ApplePassword == "" {
+	if req.TwoFactorCode != "" {
+		s.writeError(w, http.StatusBadRequest, "submit the code from an active Apple verification prompt")
+		return
+	}
+
+	if req.AppleID == "" || strings.TrimSpace(req.ApplePassword) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "apple_id and apple_password are required"})
 		return
 	}
 
-	// 1. Maintain accounts.json multi-account credential store
-	accountsJSONPaths := []string{
-		"/var/lib/sidey/signing-worker/accounts.json",
-		"/run/sidey/accounts.json",
-	}
-	for _, p := range accountsJSONPaths {
-		accounts := make(map[string]string)
-		if data, err := os.ReadFile(p); err == nil {
-			_ = json.Unmarshal(data, &accounts)
-		}
-		accounts[req.AppleID] = req.ApplePassword
-		if dir := filepath.Dir(p); dir != "" {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		if data, err := json.MarshalIndent(accounts, "", "  "); err == nil {
-			_ = os.WriteFile(p, data, 0o644)
-		}
+	if err := updateCredentialFile(req.AppleID, req.ApplePassword); err != nil {
+		s.logger.Error("could not update signing credentials", "error", err)
+		s.writeError(w, http.StatusInternalServerError, "could not save signing credentials")
+		return
 	}
 
-	// 2. Also write legacy/default credentials file
-	credsContent := fmt.Sprintf("SIDEY_APPLE_ID=%s\nSIDEY_APPLE_MAIN_PASSWORD=%s\n", req.AppleID, req.ApplePassword)
-	paths := []string{
-		"/var/lib/sidey/signing-worker/credentials",
-		"/run/secrets/apple_credentials",
-		"/home/ubuntu/git/sidey-server/deploy/secrets/apple_credentials",
-	}
-	for _, p := range paths {
-		if dir := filepath.Dir(p); dir != "" {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		_ = os.WriteFile(p, []byte(credsContent), 0o600)
-	}
-
-	// 3. If 2FA code provided, write it for signonly
-	if req.TwoFactorCode != "" {
-		codePaths := []string{
-			"/tmp/opencode/2fa-code.txt",
-			"/var/lib/sidey/signing-worker/2fa-code.txt",
-			"/run/sidey/signing-state/2fa-code.txt",
-		}
-		for _, cp := range codePaths {
-			if dir := filepath.Dir(cp); dir != "" {
-				_ = os.MkdirAll(dir, 0o755)
-			}
-			_ = os.WriteFile(cp, []byte(req.TwoFactorCode+"\n"), 0o644)
-		}
-	}
-
-	// 4. Upsert apple_accounts record by label
+	// Update the inventory after the worker credential is available.
 	var existingID uuid.UUID
 	err := s.pool.QueryRow(r.Context(), `SELECT id FROM apple_accounts WHERE label = $1`, req.AppleID).Scan(&existingID)
 	if err == nil {
 		_, err = s.pool.Exec(r.Context(), `UPDATE apple_accounts SET auth_state = 'authenticating', updated_at = now() WHERE id = $1`, existingID)
-	} else {
+	} else if errors.Is(err, pgx.ErrNoRows) {
 		_, err = s.pool.Exec(r.Context(), `INSERT INTO apple_accounts (label, auth_state, updated_at) VALUES ($1, 'authenticating', now())`, req.AppleID)
 	}
 	if err != nil {
@@ -185,7 +115,6 @@ func (s *Server) handleUpdateAppleCredentials(w http.ResponseWriter, r *http.Req
 
 	s.audit.Record(r.Context(), "admin", "apple_account.updated", audit.WithData(map[string]any{
 		"apple_id": req.AppleID,
-		"has_2fa":  req.TwoFactorCode != "",
 	}))
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -218,21 +147,10 @@ func (s *Server) handleDeleteAppleAccount(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Remove from accounts.json
-	accountsJSONPaths := []string{
-		"/var/lib/sidey/signing-worker/accounts.json",
-		"/run/sidey/accounts.json",
-	}
-	for _, accountsJSONPath := range accountsJSONPaths {
-		accounts := make(map[string]string)
-		if data, err := os.ReadFile(accountsJSONPath); err == nil {
-			if err := json.Unmarshal(data, &accounts); err == nil {
-				delete(accounts, label)
-				if out, err := json.MarshalIndent(accounts, "", "  "); err == nil {
-					_ = os.WriteFile(accountsJSONPath, out, 0o644)
-				}
-			}
-		}
+	if err := updateCredentialFile(label, ""); err != nil {
+		s.logger.Error("could not remove signing credential", "error", err)
+		s.writeError(w, http.StatusInternalServerError, "account removed but stored credentials require operator cleanup")
+		return
 	}
 
 	s.audit.Record(r.Context(), "admin", "apple_account.deleted", audit.WithData(map[string]any{
@@ -241,6 +159,48 @@ func (s *Server) handleDeleteAppleAccount(w http.ResponseWriter, r *http.Request
 	}))
 
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "id": id.String(), "apple_id": label})
+}
+
+var credentialFileLock sync.Mutex
+
+func updateCredentialFile(appleID, password string) error {
+	credentialFileLock.Lock()
+	defer credentialFileLock.Unlock()
+	dir := os.Getenv("SIDEY_SIGNER_CREDENTIAL_DIR")
+	if dir == "" {
+		dir = "/var/lib/sidey/signing-worker"
+	}
+	path := filepath.Join(dir, "accounts.json")
+	accounts := make(map[string]string)
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(data, &accounts); err != nil {
+			return fmt.Errorf("invalid accounts file: %w", err)
+		}
+		if accounts == nil {
+			return errors.New("accounts file must contain a JSON object")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if password == "" {
+		if _, exists := accounts[appleID]; !exists {
+			return nil
+		}
+		delete(accounts, appleID)
+	} else {
+		accounts[appleID] = password
+	}
+	file, err := os.CreateTemp(dir, ".accounts-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	writeErr := json.NewEncoder(file).Encode(accounts)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 type adminDeployRequest struct {
@@ -361,13 +321,13 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var (
-		deviceID           uuid.UUID
-		udid, deviceName   string
-		expiryAt           time.Time
-		sourceID           uuid.UUID
-		prevSignedID       uuid.UUID
-		accountID          uuid.UUID
-		appleID            string
+		deviceID         uuid.UUID
+		udid, deviceName string
+		expiryAt         time.Time
+		sourceID         uuid.UUID
+		prevSignedID     uuid.UUID
+		accountID        uuid.UUID
+		appleID          string
 	)
 	err := s.pool.QueryRow(r.Context(), `
 		SELECT dep.device_id, d.udid, COALESCE(d.device_name, ''),
@@ -702,12 +662,12 @@ func (s *Server) handleLiveContainerP12Push(w http.ResponseWriter, r *http.Reque
 	}))
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"status":     "ok",
-		"job_id":     jobID.String(),
-		"filename":   filename,
-		"password":   machineID,
-		"serial":     serial,
-		"message":    "Certificate p12 queued for wireless transfer to LiveContainer",
+		"status":   "ok",
+		"job_id":   jobID.String(),
+		"filename": filename,
+		"password": machineID,
+		"serial":   serial,
+		"message":  "Certificate p12 queued for wireless transfer to LiveContainer",
 	})
 }
 

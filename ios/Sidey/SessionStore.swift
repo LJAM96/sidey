@@ -23,10 +23,19 @@ final class SessionStore {
     private var probeGen = 0
     private var knownCache: KnownServers?
 
-    var baseURL: URL? {
-        var s = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.isEmpty, !s.contains("://") { s = "http://" + s }
-        return URL(string: s)
+    var baseURL: URL? { Self.secureServerURL(serverURLString) }
+
+    static func secureServerURL(_ value: String) -> URL? {
+        var address = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !address.contains("://") { address = "https://" + address }
+        guard let components = URLComponents(string: address),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/"
+        else { return nil }
+        return components.url
     }
 
     var token: String? { cachedToken }
@@ -46,10 +55,15 @@ final class SessionStore {
     }
 
     func save(urlString: String, token: String) {
-        let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cleanURL = Self.secureServerURL(urlString)?.absoluteString else { return }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty || cleanURL == baseURL?.absoluteString else { return }
+        if cleanURL != baseURL?.absoluteString {
+            serverID = nil
+            KeychainStore.saveServerID(nil)
+        }
         KeychainStore.saveServerURL(cleanURL)
-        KeychainStore.saveToken(cleanToken)
+        if !cleanToken.isEmpty { KeychainStore.saveToken(cleanToken) }
         serverURLString = cleanURL
         cachedToken = cleanToken.isEmpty ? cachedToken : cleanToken
     }
@@ -60,15 +74,6 @@ final class SessionStore {
         cachedToken = nil
         serverID = nil
         connection = .unknown
-    }
-
-    /// Switch to a new URL for the same pairing (auto-heal). The token is
-    /// kept; the server ID is re-verified by the next checkConnection.
-    func rehome(to urlString: String) {
-        let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        KeychainStore.saveServerURL(clean)
-        serverURLString = clean
     }
 
     // MARK: - Known servers (Phase 6)
@@ -108,8 +113,8 @@ final class SessionStore {
     /// Key under which the current pairing's hosts are remembered.
     var currentKnownKey: String {
         if let host = baseURL?.host {
-            let port = baseURL?.port ?? 80
-            let hostPort = port == 80 ? host : "\(host):\(port)"
+            let port = baseURL?.port ?? 443
+            let hostPort = port == 443 ? host : "\(host):\(port)"
             return KnownServers.key(id: serverID, host: hostPort)
         }
         return KnownServers.key(id: serverID, host: "")
@@ -128,16 +133,8 @@ final class SessionStore {
         known = k
     }
 
-    /// Paired but offline: probe remembered hosts and silently re-attach
-    /// only on a server-ID match (or any healthy remembered host for
-    /// legacy pairings — the host was good before). Returns online state.
+    /// Try the configured HTTPS address again.
     func heal() async -> Bool {
-        let hosts = currentKnownHosts
-        guard !hosts.isEmpty, baseURL != nil else { return false }
-        guard let hit = await DiscoveryService.probeHosts(
-            hosts: hosts, session: .shared, wantID: serverID
-        ), let url = hit.url else { return false }
-        rehome(to: url.absoluteString)
         await checkConnection()
         if case .online = connection { return true }
         return false
@@ -170,7 +167,7 @@ final class SessionStore {
                 guard gen == probeGen else { return }
                 recordServer(
                     id: identity?.id, name: identity?.name,
-                    host: host, port: baseURL.port ?? 80
+                    host: host, port: baseURL.port ?? 443
                 )
             }
         } catch APIError.unauthorized {

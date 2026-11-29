@@ -1,0 +1,12 @@
+[Unit]
+Description=Sidey WebUSB pairing session
+
+[Service]
+EnvironmentFile=/etc/sidey/device.env
+ExecStart=/opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/pair-device.py --browser
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=180
+NoNewPrivileges=yes
+UMask=0077

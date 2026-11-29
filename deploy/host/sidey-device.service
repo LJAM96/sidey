@@ -17,10 +17,13 @@
 Description=Sidey device service (same-host intents over unix socket)
 After=network-online.target docker.service
 Wants=network-online.target
+Conflicts=sidey-refresh-agent.service
 
 [Service]
 Type=simple
-ExecStart=/opt/sidey/venv-pmd3/bin/python3 /home/ubuntu/git/sidey-server/scripts/sidey-device.py
+ExecStart=/opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/sidey-device.py
+EnvironmentFile=/etc/sidey/device.env
+Environment=SIDEY_WIRELESS_BIN=/opt/sidey/current/bin/wireless
 Environment=SIDEY_DEVICE_SOCKET=/run/sidey/device.sock
 Environment=SIDEY_AGENT_STATE_DIR=/var/lib/sidey/device-service
 Environment=SIDEY_IPA_DIR=/var/lib/sidey/device-service/ipas

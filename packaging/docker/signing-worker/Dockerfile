@@ -3,13 +3,13 @@
 #
 # Stage 1: the isideload signonly binary (Rust, headless signing).
 FROM rust:1.97-alpine AS signonly-builder
-RUN apk add --no-cache musl-dev openssl-dev pkgconfig
+RUN apk add --no-cache build-base cmake openssl-dev perl pkgconf
 WORKDIR /src
 COPY third_party/isideload/Cargo.toml ./Cargo.toml
 COPY third_party/isideload/Cargo.lock ./Cargo.lock
 COPY third_party/isideload/isideload ./isideload
 COPY third_party/isideload/examples ./examples
-RUN cargo build --release -p signonly -p p12export -p appids
+RUN cargo build --locked --release -p signonly -p p12export -p appids
 
 # Stage 2: the signing worker service (Go).
 FROM golang:1.24-alpine AS worker-builder

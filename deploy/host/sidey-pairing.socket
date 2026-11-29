@@ -1,0 +1,14 @@
+[Unit]
+Description=Sidey WebUSB pairing socket
+
+[Socket]
+ListenStream=/run/sidey/pairing.sock
+SocketUser=root
+SocketGroup=sidey
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

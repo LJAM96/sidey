@@ -18,6 +18,7 @@ then keeps the tunnel alive.
 
 import argparse
 import asyncio
+from pathlib import Path
 
 from pymobiledevice3.remote.common import TunnelProtocol
 from pymobiledevice3.remote.tunnel_service import RemotePairingTunnelService, start_tunnel
@@ -32,17 +33,19 @@ async def main():
     args = parser.parse_args()
 
     service = RemotePairingTunnelService(args.udid, args.address, args.port)
-    await service.connect()
+    await service.connect(autopair=False)
     async with start_tunnel(service, protocol=TunnelProtocol.TCP) as tunnel_result:
         endpoint = f"{tunnel_result.address} {tunnel_result.port}"
         print(endpoint, flush=True)
+        endpoint_file = Path(args.endpoint_file)
+        temporary = endpoint_file.with_suffix(".tmp")
+        temporary.write_text(endpoint + "\n")
+        temporary.replace(endpoint_file)
         try:
-            with open(args.endpoint_file, "w") as f:
-                f.write(endpoint)
-        except OSError as e:
-            print(f"warning: could not write {args.endpoint_file}: {e}", flush=True)
-        while True:
-            await asyncio.sleep(3600)
+            await tunnel_result.client.wait_closed()
+        finally:
+            endpoint_file.unlink(missing_ok=True)
+
 
 
 if __name__ == "__main__":

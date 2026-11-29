@@ -29,11 +29,12 @@
 //! Success output (single JSON line on stdout):
 //!   {"status":"ok","installed":true,"profile_expiry_at":"...","cert_serial":"...",
 //!    "team_id":"...","signed_bundle_identifier":"..."}
+use idevice::{RsdService, installation_proxy::InstallationProxyClient, rsd::RsdHandshake};
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
-    dev::device_type::DeveloperDeviceType,
     dev::developer_session::DeveloperSession,
+    dev::device_type::DeveloperDeviceType,
     dev::devices::DevicesApi,
     dev::teams::TeamsApi,
     sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
@@ -78,45 +79,91 @@ fn read_embedded_profile_expiry(bundle_dir: &std::path::Path) -> String {
 /// carry signed derivatives from the signing worker). No anisette provider,
 /// no Apple account, no developer session and no 2FA are constructed here —
 /// installing must be incapable of authenticating by construction.
-async fn run_install_only(rsd_host: std::net::IpAddr, rsd_port: u16, app_path: PathBuf) {
+async fn connect_target(host: std::net::IpAddr, port: u16) -> RsdHandshake {
+    let stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .expect("Failed to connect to RSD tunnel");
+    let handshake = RsdHandshake::new(stream)
+        .await
+        .expect("RSD handshake failed");
+    let expected = env::var("DEVICE_UDID").expect("DEVICE_UDID is required");
+    let actual = handshake
+        .properties
+        .get("UniqueDeviceID")
+        .and_then(plist::Value::as_string);
+    assert!(
+        actual.is_some_and(|actual| actual.eq_ignore_ascii_case(&expected)),
+        "RSD tunnel does not identify the requested device. Check pairing and tunnel settings."
+    );
+    handshake
+}
+
+async fn run_install_only(
+    rsd_host: std::net::IpAddr,
+    rsd_port: u16,
+    app_path: PathBuf,
+    verify_only: bool,
+) {
     let app = isideload::sideload::application::Application::new(app_path)
         .unwrap_or_else(|e| panic!("failed to read app bundle: {e:?}"));
     let bundle_dir = app.bundle.bundle_dir.clone();
-    let signed_bundle_identifier = app.bundle.bundle_identifier().unwrap_or("").to_string();
+    let identifier = app
+        .bundle
+        .bundle_identifier()
+        .expect("App bundle lacks an identifier");
+    let version = |key| {
+        app.bundle
+            .app_info
+            .get(key)
+            .and_then(plist::Value::as_string)
+    };
     let profile_expiry_at = read_embedded_profile_expiry(&bundle_dir);
-
-    let stream = tokio::net::TcpStream::connect((rsd_host, rsd_port))
-        .await
-        .expect("Failed to connect to RSD tunnel");
-    let mut handshake = idevice::rsd::RsdHandshake::new(stream)
-        .await
-        .expect("RSD handshake failed");
-    println!(
-        "RSD handshake OK - protocol v{}, {} services",
-        handshake.protocol_version,
-        handshake.services.len()
-    );
+    let mut handshake = connect_target(rsd_host, rsd_port).await;
     let mut provider = rsd_host;
+    if !verify_only {
+        isideload::sideload::install::install_app_rsd(
+            &mut provider,
+            &mut handshake,
+            &bundle_dir,
+            |progress| println!("Installing: {progress}%"),
+        )
+        .await
+        .expect("Failed to install app on device over RSD");
+    }
 
-    println!("Installing pre-signed {signed_bundle_identifier} over RSD tunnel...");
-    isideload::sideload::install::install_app_rsd(
-        &mut provider,
-        &mut handshake,
-        &bundle_dir,
-        |progress| println!("Installing: {}%", progress),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("Failed to install app on device over RSD: {e:?}"));
-
-    println!("TERMINAL INSTALL Complete");
+    let mut proxy = InstallationProxyClient::connect_rsd(&mut provider, &mut handshake)
+        .await
+        .expect("Could not access installation inventory");
+    let apps = proxy
+        .browse(None)
+        .await
+        .expect("Could not read installation inventory");
+    let found = apps
+        .iter()
+        .filter_map(plist::Value::as_dictionary)
+        .any(|entry| {
+            entry
+                .get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string)
+                == Some(identifier)
+                && ["CFBundleShortVersionString", "CFBundleVersion"]
+                    .iter()
+                    .all(|key| {
+                        version(key).is_none_or(|expected| {
+                            entry.get(*key).and_then(plist::Value::as_string) == Some(expected)
+                        })
+                    })
+        });
+    assert!(found, "Installed bundle and version could not be verified");
     println!(
         "{}",
         serde_json::json!({
             "status": "ok",
             "installed": true,
+            "verified": true,
             "resigned": false,
             "profile_expiry_at": profile_expiry_at,
-            "signed_bundle_identifier": signed_bundle_identifier,
+            "signed_bundle_identifier": identifier,
         })
     );
 }
@@ -124,7 +171,9 @@ async fn run_install_only(rsd_host: std::net::IpAddr, rsd_port: u16, app_path: P
 #[tokio::main]
 async fn main() {
     isideload::init().expect("Failed to initialize error reporting");
-    let subscriber = FmtSubscriber::builder().with_max_level(Level::INFO).finish();
+    let subscriber = FmtSubscriber::builder()
+        .with_max_level(Level::INFO)
+        .finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
     let args: Vec<String> = env::args().collect();
@@ -132,9 +181,22 @@ async fn main() {
     // Install-only mode is decided FIRST, before any Apple object exists:
     // `wireless install <signed.ipa>`, or SKIP_SIGN=1 with the legacy
     // positional form (`wireless <apple_id> <signed.ipa>`).
-    let install_subcommand = args.get(1).is_some_and(|a| a == "install");
-    let install_only =
-        install_subcommand || env::var("SKIP_SIGN").as_deref() == Ok("1");
+    let verify_only = args.get(1).is_some_and(|s| s == "verify");
+    let probe_only = args.get(1).is_some_and(|s| s == "probe");
+    let install_subcommand = verify_only || args.get(1).is_some_and(|s| s == "install");
+    let rsd_host: std::net::IpAddr = env::var("RSD_ADDR")
+        .expect("RSD_ADDR is required")
+        .parse()
+        .expect("RSD_ADDR must be an IP");
+    let rsd_port: u16 = env::var("RSD_PORT")
+        .expect("RSD_PORT is required")
+        .parse()
+        .expect("RSD_PORT must be a port");
+    if probe_only {
+        connect_target(rsd_host, rsd_port).await;
+        return;
+    }
+    let install_only = install_subcommand || env::var("SKIP_SIGN").as_deref() == Ok("1");
 
     let apple_id = args
         .get(1)
@@ -153,17 +215,8 @@ async fn main() {
             .expect("Please provide the path to the app to install"),
     );
 
-    let rsd_host: std::net::IpAddr = env::var("RSD_ADDR")
-        .unwrap_or_else(|_| "fd14:1218:8b43::1".to_string())
-        .parse()
-        .expect("RSD_ADDR must be an IP");
-    let rsd_port: u16 = env::var("RSD_PORT")
-        .unwrap_or_else(|_| "51569".to_string())
-        .parse()
-        .expect("RSD_PORT must be a port");
-
     if install_only {
-        run_install_only(rsd_host, rsd_port, app_path).await;
+        run_install_only(rsd_host, rsd_port, app_path, verify_only).await;
         return;
     }
 
@@ -185,7 +238,9 @@ async fn main() {
 
     let get_2fa_code = |params: TwoFactorCallbackParams| {
         if params.unknown {
-            println!("The most recently attempted 2FA method failed, please try a different method.");
+            println!(
+                "The most recently attempted 2FA method failed, please try a different method."
+            );
         } else if params.sms {
             println!("SMS 2FA code requested; enter the code from your messages.");
         } else {
@@ -233,7 +288,10 @@ async fn main() {
         .anisette_provider(
             RemoteV3AnisetteProvider::default()
                 .unwrap()
-                .set_url(&env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()))
+                .set_url(
+                    &env::var("ANISETTE_URL")
+                        .unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()),
+                )
                 .set_serial_number("2".to_string())
                 .set_storage(Box::new(FsStorage::new(storage_dir()))),
         )
@@ -266,10 +324,7 @@ async fn main() {
         .list_teams()
         .await
         .expect("failed to list developer teams");
-    let team = teams
-        .first()
-        .expect("no developer teams available")
-        .clone();
+    let team = teams.first().expect("no developer teams available").clone();
     dev_session
         .ensure_device_registered(&team, &device_name, &device_udid, device_type.clone())
         .await
@@ -279,18 +334,19 @@ async fn main() {
         teams.first().map(|t| t.team_id.clone())
     };
 
-    let cert_selection_prompt = |certs: &Vec<isideload::dev::certificates::DevelopmentCertificate>| {
-        eprintln!("Maximum number of certificates reached; refusing to revoke automatically.");
-        for (index, cert) in certs.iter().enumerate() {
-            eprintln!(
-                "({}) {}: {}",
-                index + 1,
-                cert.name.as_deref().unwrap_or("<Unnamed>"),
-                cert.machine_name.as_deref().unwrap_or("<No Machine Name>"),
-            );
-        }
-        None
-    };
+    let cert_selection_prompt =
+        |certs: &Vec<isideload::dev::certificates::DevelopmentCertificate>| {
+            eprintln!("Maximum number of certificates reached; refusing to revoke automatically.");
+            for (index, cert) in certs.iter().enumerate() {
+                eprintln!(
+                    "({}) {}: {}",
+                    index + 1,
+                    cert.name.as_deref().unwrap_or("<Unnamed>"),
+                    cert.machine_name.as_deref().unwrap_or("<No Machine Name>"),
+                );
+            }
+            None
+        };
 
     let mut sideloader = SideloaderBuilder::new(dev_session, apple_id.to_string())
         .team_selection(TeamSelection::PromptOnce(team_selection_prompt))

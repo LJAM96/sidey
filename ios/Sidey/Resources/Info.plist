@@ -28,14 +28,6 @@
 	<array>
 		<string>_sidey._tcp</string>
 	</array>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<!-- Sidey talks to a self-hosted server over plain HTTP on the
-		     local network / tailnet. Revisit with TLS + pinning when the
-		     control plane terminates HTTPS. -->
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

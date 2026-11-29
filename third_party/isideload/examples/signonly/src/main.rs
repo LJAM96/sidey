@@ -14,7 +14,7 @@
 //!   DEVICE_NAME            target device display name
 //!   DEVICE_TYPE            target platform: ios|tvos|watchos (default ios)
 //!   MACHINE_NAME           certificate identity machine name (default isideload-minimal)
-//!   SIGNONLY_2FA_CODE_FILE path to a file containing a 2FA code (default /tmp/opencode/2fa-code.txt)
+//!   SIGNONLY_2FA_CODE_FILE path to a file containing a 2FA code (default an explicitly configured verification response file)
 //!
 //! Credentials: the Apple ID is a positional argument; the password is read
 //! from the SIDEY_APPLE_MAIN_PASSWORD environment variable. The password is
@@ -123,46 +123,7 @@ fn classify(error: &rootcause::Report) -> (String, String) {
 }
 
 fn get_2fa_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
-    if params.unknown {
-        eprintln!("The most recently attempted 2FA method failed, please try a different method.");
-    } else if params.sms {
-        eprintln!("SMS 2FA code requested; enter the code from your messages.");
-    } else {
-        eprintln!("2FA push sent to your devices. Codes expire quickly; prefer SMS: send 'p<id>' to request one.");
-    }
-    for n in &params.numbers {
-        eprintln!("SMS number ID {}: {}", n.id, n.number_with_dial_code);
-    }
-
-    let code_file = env::var("SIGNONLY_2FA_CODE_FILE")
-        .unwrap_or_else(|_| "/tmp/opencode/2fa-code.txt".to_string());
-    let mut code = String::new();
-    for _ in 0..600 {
-        if let Ok(c) = std::fs::read_to_string(&code_file) {
-            let c = c.trim().to_string();
-            if !c.is_empty() {
-                let _ = std::fs::remove_file(&code_file);
-                code = c;
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-    }
-    if code.is_empty() {
-        let _ = std::io::stdin().read_line(&mut code);
-    }
-
-    if code.trim().starts_with('p') {
-        let selected_id = code.trim()[1..].parse::<u32>().unwrap();
-        return TwoFactorCallbackResponse::SendSms(selected_id);
-    }
-    if code.trim() == "d" {
-        return TwoFactorCallbackResponse::SendToDevices;
-    }
-    if code.trim() == "r" && !params.unknown {
-        return TwoFactorCallbackResponse::ResendCode;
-    }
-    TwoFactorCallbackResponse::SubmitCode(code.trim().to_string())
+    isideload::auth::sidey_prompt::request_code(params)
 }
 
 /// Zip the signed .app bundle into an IPA with the canonical Payload layout.

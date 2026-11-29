@@ -82,6 +82,8 @@ LIVECONTAINER_PUSH = os.environ.get(
 INSTALLED_APPS_SCRIPT = os.environ.get(
     "SIDEY_INSTALLED_APPS_SCRIPT", str(REPO_DIR / "scripts/installed-apps.py"))
 RSD_ENDPOINT_FILE = os.environ.get("SIDEY_RSD_ENDPOINT_FILE", "/run/sidey/rsd-endpoint")
+WIRELESS_BIN = os.environ.get("SIDEY_WIRELESS_BIN", str(REPO_DIR / "third_party/isideload/target/release/wireless"))
+ENABLE_TVOS = os.environ.get("SIDEY_ENABLE_TVOS") == "1"
 
 
 def log(msg):
@@ -382,14 +384,28 @@ def probe_ios_devices():
     return devices
 
 
+def ios_tunnel_reachable(udid):
+    if not udid:
+        return False
+    try:
+        host, port = Path(RSD_ENDPOINT_FILE).read_text().split()
+        env = dict(os.environ, DEVICE_UDID=udid, RSD_ADDR=host, RSD_PORT=port)
+        return subprocess.run([WIRELESS_BIN, "probe"], env=env, timeout=8,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def build_inventory(cp):
-    devices = probe_ios_devices()
-    if DEVICE_UDID:
+    # Install jobs use the wireless tunnel. A USB listing alone does not
+    # establish wireless reachability or unlock an automatic refresh.
+    devices = []
+    if DEVICE_UDID and ios_tunnel_reachable(DEVICE_UDID):
         devices.append({
             "udid": DEVICE_UDID, "platform": "ios", "device_name": DEVICE_NAME,
-            "model": "iPhone", "os_version": "", "pairing_status": "paired",
+            "model": "", "os_version": "", "pairing_status": "paired",
         })
-    if TVOS_UDID:
+    if ENABLE_TVOS and TVOS_UDID:
         devices.append({
             "udid": TVOS_UDID, "platform": "tvos", "device_name": TVOS_NAME,
             "model": "Apple TV", "os_version": "", "pairing_status": "paired",
@@ -407,7 +423,7 @@ def _job_target(job):
     if isinstance(params, str):
         params = json.loads(params)
     platform_name = params.get("platform", "ios")
-    udid = params.get("device_udid") or (TVOS_UDID if platform_name == "tvos" else DEVICE_UDID)
+    udid = params.get("device_udid") or params.get("udid") or (TVOS_UDID if platform_name == "tvos" else DEVICE_UDID)
     ip = params.get("device_ip") or (TVOS_IP if platform_name == "tvos" else DEVICE_IP)
     port = params.get("device_port") or (TVOS_PORT if platform_name == "tvos" else "")
     return platform_name, udid, ip, port, params
@@ -420,18 +436,15 @@ def _wrapper_for(platform_name, wrapper, ipa, udid, ip, port, job_type=""):
         cmd.append(ipa)
     if platform_name == "tvos":
         env["DEVICE_UDID"] = udid
-        env["DEVICE_IDENTIFIER"] = udid
+        env["DEVICE_IDENTIFIER"] = os.environ.get("SIDEY_TVOS_PAIRING_ID") or udid
         env["DEVICE_IP"] = ip
         env["DEVICE_PORT"] = port or TVOS_PORT
     else:
         env["DEVICE_UDID"] = udid or DEVICE_UDID
         env["DEVICE_IP"] = ip or DEVICE_IP
-        # Install jobs carry already-signed derivatives from the signing
-        # worker: install them as-is. Re-signing here appends a second team
-        # suffix and churns portal App IDs (0xe8008015 outage, Sep 2026).
-        # Refresh/verify jobs carry source IPAs and still sign+install.
-        if job_type == "install":
-            env["SKIP_SIGN"] = "1"
+        # Production iOS install and verification consume a signed derivative.
+        env["VERIFY_ONLY"] = "1" if job_type == "verify" else "0"
+        env["RSD_ENDPOINT_FILE"] = RSD_ENDPOINT_FILE
     return cmd, env
 
 
@@ -458,18 +471,23 @@ def _extract_progress(line):
     return int(m.group(1)) if m else None
 
 
-def _extract_expiry(captured):
+def _verified_install(captured):
     for line in reversed(captured):
-        stripped = line.strip()
-        if not stripped.startswith("{"):
+        if not line.startswith("{"):
             continue
         try:
-            doc = json.loads(stripped)
+            result = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if doc.get("status") == "ok" and doc.get("profile_expiry_at"):
-            return doc["profile_expiry_at"]
+        if (result.get("status") == "ok" and result.get("verified")
+                and result.get("signed_bundle_identifier") and result.get("profile_expiry_at")):
+            return result
     return None
+
+
+def _extract_expiry(captured):
+    result = _verified_install(captured)
+    return result["profile_expiry_at"] if result else None
 
 
 def _fail_refresh(cp, job_id, stage, child_id, category, details):
@@ -522,6 +540,10 @@ def _run_refresh_ios(cp, job, cache_dir):
     source_id = params.get("source_artifact_id") or params.get("artifact_id") or ""
     log(f"job {job_id}: starting refresh orchestration (ios udid={udid or '?'})")
     cp.update(job_id, "in_progress", progress=0)
+    if not ios_tunnel_reachable(udid):
+        _fail_refresh(cp, job_id, "install", "", "rsd_unavailable",
+                      "Device is offline or needs pairing. Check the wireless tunnel.")
+        return
     if not source_id:
         _fail_refresh(cp, job_id, "schedule", "", "other",
                       "refresh job carries no source artifact_id (refusing to guess)")
@@ -614,10 +636,11 @@ def _run_refresh_ios(cp, job, cache_dir):
         ipa = _download_ipa(cp, cache_dir, signed_id)
         cmd, env = _wrapper_for(platform_name, IOS_INSTALL_WRAPPER,
                                 ipa, udid, ip, port, "install")
-        # Pause our heartbeat while the wrapper keeps the install lease itself.
-        stop.set()
-        thread.join(timeout=2)
+        # The parent and install child both need live leases until completion.
         rc, captured, duration, timed_out = _run_wrapper(cp, install_id, cmd, env)
+        if rc == 0 and not _verified_install(captured):
+            rc = 1
+            captured.append("Device did not report the installed bundle and version.")
         _report(cp, install_id, rc, captured, duration, timed_out)
         if rc != 0:
             st = cp.job_status(install_id)
@@ -697,7 +720,7 @@ def run_intent(cp, job, cache_dir):
     # uninstall is tvOS-only today (tvos-uninstall.sh); iOS has no
     # uninstaller wrapper yet.
     if job_type == "uninstall":
-        if platform_name != "tvos":
+        if platform_name != "tvos" or not ENABLE_TVOS:
             cp.update(job_id, "failed", error_category="unsupported_job_type",
                       error_details="uninstall is not implemented for ios yet")
             return
@@ -707,11 +730,16 @@ def run_intent(cp, job, cache_dir):
         _report(cp, job_id, rc, captured, duration, timed_out)
         return
 
-    # iOS refresh goes through the signing worker (orchestrated sign +
-    # install-only); tvOS refresh keeps its delegated reinstall path, and
-    # remote nodes (no socket endpoints) keep the legacy monolithic wrapper.
-    if job_type == "refresh" and platform_name != "tvos" and not cp.remote:
-        _run_refresh_ios(cp, job, cache_dir)
+    if platform_name != "tvos" and job_type == "refresh":
+        if cp.remote:
+            cp.update(job_id, "failed", error_category="unsupported_job_type",
+                      error_details="Scheduled refresh requires the same-host device service.")
+        else:
+            _run_refresh_ios(cp, job, cache_dir)
+        return
+    if platform_name == "tvos" and (not ENABLE_TVOS or job_type == "verify"):
+        cp.update(job_id, "failed", error_category="unsupported_job_type",
+                  error_details="Apple TV install and refresh require the experimental tvOS configuration.")
         return
 
     log(f"job {job_id}: starting {job_type} ({platform_name} udid={udid or '?'})")
@@ -724,7 +752,7 @@ def run_intent(cp, job, cache_dir):
     # burns a retry on "Tunnel did not come up" (seen Sep 2026: 5x fail on one
     # job, another dead after 15). tvOS brings its own tunnel in tvos-lib.sh.
     if platform_name != "tvos" and job_type in ("install", "verify", "refresh"):
-        if not _wait_for_rsd_endpoint(120):
+        if not _wait_for_rsd_endpoint(120) or not ios_tunnel_reachable(udid):
             log(f"job {job_id}: RSD tunnel is not up (check sidey-wireless-tunnel.service)")
             cp.update(job_id, "failed", error_category="install_failed",
                       error_details="RSD tunnel is not up (check sidey-wireless-tunnel.service)")
@@ -733,8 +761,7 @@ def run_intent(cp, job, cache_dir):
     try:
         ipa = _resolve_ipa(cp, job, cache_dir)
         if job_type in ("install", "verify") and ipa is None:
-            cfg_ipa = params.get("ipa_path") or ""
-            ipa = cfg_ipa or None
+            raise ValueError("Install and verify jobs require a signed artifact.")
         cmd, env = _wrapper_for(platform_name,
                                 IOS_INSTALL_WRAPPER if platform_name == "ios" else TVOS_INSTALL_WRAPPER,
                                 ipa or "", udid, ip, port, job_type)
@@ -744,6 +771,9 @@ def run_intent(cp, job, cache_dir):
         cp.update(job_id, "failed", error_category="install_failed",
                   error_details=str(exc))
         return
+    if rc == 0 and platform_name != "tvos" and not _verified_install(captured):
+        rc = 1
+        captured.append("Device did not report the installed bundle and version.")
     _report(cp, job_id, rc, captured, duration, timed_out)
 
 
@@ -978,12 +1008,12 @@ def _wait_for_control_plane(cp):
 
 def daemon_loop(cp):
     _wait_for_control_plane(cp)
-    build_inventory(cp)
     log(f"polling intents every {POLL_SECONDS}s")
     while True:
         try:
             cp.heartbeat()
-            for job in cp.claim(limit=5):
+            build_inventory(cp)
+            for job in cp.claim(limit=1):
                 run_intent(cp, job, IPA_DIR)
         except Exception as exc:
             log(f"poll error: {exc}")

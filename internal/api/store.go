@@ -1242,18 +1242,26 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 	// 1. Download remote IPA stream to temp, capped like uploads so a
 	// hostile or broken source cannot exhaust the artifact volume.
 	client := &http.Client{Timeout: 90 * time.Second}
-	dlReq, err := http.NewRequest("GET", req.DownloadURL, nil)
+	repository, assetPattern := catalogGitHubOrigin(req.DownloadURL)
+	if repository != "" {
+		client = githubUpdateClient()
+	}
+	dlReq, err := http.NewRequestWithContext(r.Context(), "GET", req.DownloadURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid download url"})
 		return
 	}
 	dlReq.Header.Set("User-Agent", "Sidey-Store-Downloader/1.0")
 	dlResp, err := client.Do(dlReq)
-	if err != nil || dlResp.StatusCode != http.StatusOK {
+	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to download IPA from source"})
 		return
 	}
 	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to download IPA from source"})
+		return
+	}
 
 	sha256Hex, tmp, err := s.artifacts.SaveToTemp(io.LimitReader(dlResp.Body, s.maxArtifactBytes+1))
 	if err != nil {
@@ -1286,17 +1294,33 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 		filename = filename + ".ipa"
 	}
 
+	// LiveContainer itself must always be signed natively with an Apple developer cert.
+	if strings.Contains(strings.ToLower(req.Name), "livecontainer") ||
+		strings.Contains(strings.ToLower(req.DownloadURL), "livecontainer") ||
+		meta.BundleIdentifier == "com.kdt.livecontainer" {
+		req.Mode = "native"
+	}
+
 	// 4. Save artifact in database. Imports land quarantined like uploads
 	// and need explicit approval in the dashboard; re-importing known bytes
 	// never changes the stored quarantine state.
 	var artifactID uuid.UUID
 	var quarantineState string
 	err = s.pool.QueryRow(r.Context(), `
-		INSERT INTO artifacts (sha256, filename, bundle_identifier, version, platform, quarantine_state, source)
-		VALUES ($1, $2, $3, $4, $5, 'quarantined', 'store')
-		ON CONFLICT (sha256) DO UPDATE SET filename = EXCLUDED.filename
-		RETURNING id, quarantine_state`,
-		sha256Hex, filename, meta.BundleIdentifier, meta.Version, meta.Platform).Scan(&artifactID, &quarantineState)
+		WITH artifact AS (
+			INSERT INTO artifacts (sha256, filename, bundle_identifier, version, platform, quarantine_state, source)
+			VALUES ($1, $2, $3, $4, $5, 'quarantined', 'store')
+			ON CONFLICT (sha256) DO UPDATE SET filename = EXCLUDED.filename
+			RETURNING id, quarantine_state
+		), origin AS (
+			INSERT INTO catalog_github_origins (artifact_id, device_id, repository, asset_pattern)
+			SELECT id, $6::uuid, $7::text, $8 FROM artifact
+			WHERE $7 <> '' AND $9 = 'native'
+			ON CONFLICT DO NOTHING
+		)
+		SELECT id, quarantine_state FROM artifact`,
+		sha256Hex, filename, meta.BundleIdentifier, meta.Version, meta.Platform,
+		req.DeviceID, repository, assetPattern, req.Mode).Scan(&artifactID, &quarantineState)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "artifact database upsert failed")
 		return
@@ -1308,13 +1332,6 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.pool.Exec(r.Context(), `
 			UPDATE app_subscriptions SET seen_version = $2 WHERE bundle_id = $1`,
 			meta.BundleIdentifier, meta.Version)
-	}
-
-	// LiveContainer itself must always be signed natively with Apple developer cert
-	if strings.Contains(strings.ToLower(req.Name), "livecontainer") ||
-		strings.Contains(strings.ToLower(req.DownloadURL), "livecontainer") ||
-		meta.BundleIdentifier == "com.kdt.livecontainer" {
-		req.Mode = "native"
 	}
 
 	// Fresh imports are quarantined: store now, install only after explicit

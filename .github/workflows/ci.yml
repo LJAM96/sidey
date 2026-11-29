@@ -32,14 +32,11 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - name: Integration tests (migrations 000001-000009 applied)
+      - name: Integration tests against PostgreSQL
         env:
-          # Migrations 000001..000009 are applied by the test harness and the
-          # suite covers enrolment/roles, the device service socket channel,
-          # claim gating and artifact upload.
           DATABASE_URL: postgres://sidey:sidey@localhost:5432/sidey_test?sslmode=disable
         run: |
-          go test -count=1 ./internal/... 
+          go test -count=1 ./...
 
   rust:
     name: Rust (crates)
@@ -49,7 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check + test isideload examples
         working-directory: third_party/isideload
-        run: cargo check -p signonly -p wireless -p p12export
+        run: cargo check --locked -p signonly -p wireless -p p12export -p appids
       - name: Check + test workspace crates
         run: |
           for crate in rust/*/; do
@@ -78,31 +75,68 @@ jobs:
       - name: Shellcheck
         run: |
           shopt -s globstar
-          shellcheck scripts/*.sh scripts/phase-b/*.sh
+          shellcheck scripts/*.sh scripts/phase-b/*.sh deploy/host/backup-sidey.sh packaging/systemd/build-device-package.sh
 
-  docker:
-    name: Compose + migrations sanity
-    runs-on: ubuntu-latest
+  release:
+    name: Linux release build and smoke test
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      SIDEY_ADMIN_API_KEY: ci-only-administrator-key
+      SIDEY_DOMAIN: sidey.example.com
     steps:
       - uses: actions/checkout@v4
-      - name: Validate compose files
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify pinned device-service dependencies
         run: |
-          docker compose -f deploy/compose.yaml --env-file /dev/null config >/dev/null
-          docker compose -f deploy/compose.yaml -f deploy/compose.oracle.yaml --env-file /dev/null \
-            -e SIDEY_DOMAIN=ci.example.com config >/dev/null
-      - name: Migration sequence is ordered and free of missing numbers
+          python -m venv /tmp/sidey-venv
+          /tmp/sidey-venv/bin/pip install --require-hashes -r packaging/systemd/requirements.lock
+          /tmp/sidey-venv/bin/python -c 'from pymobiledevice3.remote.tunnel_service import RemotePairingTunnelService, start_tunnel'
+      - name: Build the device-service package
+        run: packaging/systemd/build-device-package.sh "$GITHUB_SHA"
+      - name: Build container images and start the control plane
         run: |
-          python3 - "$PWD/migrations" <<'PYEOF'
-          import os, re, sys
-          d = sys.argv[1]
-          names = sorted(n for n in os.listdir(d) if n.endswith('.sql'))
-          expect = 1
-          for n in names:
-              m = re.match(r"(\d+)_.+\.sql$", n)
-              if not m:
-                  sys.exit(f"bad name: {n}")
-              if int(m.group(1)) != expect:
-                  sys.exit(f"gap/dup before {n} (expected {expect:06d})")
-              expect += 1
-          print(f"OK: {len(names)} ordered migrations")
-          PYEOF
+          sudo install -d -m 0770 -o 10001 -g 10001 /run/sidey
+          printf 'ci-database-password\n' > deploy/secrets/db_password
+          openssl rand -hex 32 > deploy/secrets/apple_credential_key
+          touch deploy/secrets/apple_credentials
+          docker compose -f deploy/compose.yaml -f deploy/compose.oracle.yaml config --quiet
+          docker compose -f deploy/compose.yaml build control-plane signing-worker
+          docker compose -f deploy/compose.yaml up -d --wait postgres migrate control-plane
+      - name: Smoke test administrator sign-in and worker enrollment
+        run: |
+          set -euo pipefail
+          url=http://127.0.0.1:8080
+          curl -fsS "$url/healthz"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/api/v1/dashboard/devices")" = 401
+          curl -fsS -D /tmp/sidey-session-headers -o /dev/null -X POST \
+            -H "Authorization: Bearer $SIDEY_ADMIN_API_KEY" "$url/api/v1/dashboard/session"
+          grep -qi '^set-cookie: __Host-sidey-session=' /tmp/sidey-session-headers
+          token="$(curl -fsS -X POST -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $SIDEY_ADMIN_API_KEY" \
+            -d '{"label":"CI worker","role":"signing-worker"}' "$url/api/v1/admin/enrolment-tokens" | jq -er .token)"
+          SIDEY_SIGNING_WORKER_TOKEN="$token" docker compose -f deploy/compose.yaml \
+            up -d --wait --no-deps signing-worker
+          curl -fsS http://127.0.0.1:8090/healthz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidey-device-${{ matrix.runner }}
+          path: dist/sidey-device-*
+          if-no-files-found: error
+
+  ios:
+    name: iOS companion tests
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          device="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for runtime, devices in json.load(sys.stdin)["devices"].items() if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone")))' )"
+          xcodebuild -project ios/Sidey.xcodeproj -scheme SideyTests \
+            -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO test

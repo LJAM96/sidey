@@ -78,11 +78,11 @@ func (s *Server) loadRefreshContext(r *http.Request, refreshID uuid.UUID) (*refr
 		return nil, http.StatusConflict, map[string]any{"error": "refresh job is not active"}
 	}
 	var refreshParams struct {
-		DeploymentID         *uuid.UUID `json:"deployment_id"`
-		SourceArtifactID     *uuid.UUID `json:"source_artifact_id"`
-		ArtifactID           uuid.UUID  `json:"artifact_id"`
-		AppleID              string     `json:"apple_id"`
-		PreviousSignedID     *uuid.UUID `json:"previous_signed_artifact_id"`
+		DeploymentID     *uuid.UUID `json:"deployment_id"`
+		SourceArtifactID *uuid.UUID `json:"source_artifact_id"`
+		ArtifactID       uuid.UUID  `json:"artifact_id"`
+		AppleID          string     `json:"apple_id"`
+		PreviousSignedID *uuid.UUID `json:"previous_signed_artifact_id"`
 	}
 	if err := json.Unmarshal(params, &refreshParams); err != nil {
 		return nil, http.StatusBadRequest, map[string]any{"error": "refresh job parameters malformed"}
@@ -200,7 +200,10 @@ func (s *Server) resolveUpdateArtifact(ctx context.Context, deploymentID, source
 		SELECT id, COALESCE(version, ''), filename
 		FROM artifacts
 		WHERE bundle_identifier = $1 AND COALESCE(platform, '') = $2
-		  AND quarantine_state = 'approved' AND id <> $3`, bundle, platform, sourceID)
+		  AND quarantine_state = 'approved' AND id <> $3
+		  AND (source IS DISTINCT FROM 'github-auto' OR EXISTS (
+			SELECT 1 FROM github_update_sources g WHERE g.deployment_id = $4 AND g.artifact_id = artifacts.id
+		  ))`, bundle, platform, sourceID, deploymentID)
 	if err != nil {
 		return uuid.Nil, "", "", false
 	}
@@ -370,13 +373,24 @@ func (s *Server) handleDeviceEnsureInstall(w http.ResponseWriter, r *http.Reques
 	var signedBundle, deviceUdid, devicePlatform string
 	err = s.pool.QueryRow(r.Context(), `
 		SELECT sa.signed_bundle_identifier, d.udid, d.platform
-		FROM signed_artifacts sa, devices d
+		FROM signed_artifacts sa JOIN devices d ON d.id = sa.device_id
 		WHERE sa.id = $1 AND d.id = $2`,
 		signOut.SignedArtifactID, rc.deviceID).
 		Scan(&signedBundle, &deviceUdid, &devicePlatform)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "signed artifact or device not found"})
 		return
+	}
+	if rc.deploymentID != nil {
+		var previousBundle string
+		err := s.pool.QueryRow(r.Context(), `
+			SELECT COALESCE(sa.signed_bundle_identifier, ir.installed_bundle_identifier, '')
+			FROM installation_records ir LEFT JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
+			WHERE ir.deployment_id = $1`, rc.deploymentID).Scan(&previousBundle)
+		if err != nil || previousBundle == "" || previousBundle != signedBundle {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "refresh would change the installed app’s signing identity"})
+			return
+		}
 	}
 	installFields := map[string]any{
 		"artifact_id":        signOut.SignedArtifactID.String(),

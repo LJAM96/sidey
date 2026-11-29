@@ -9,6 +9,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use rootcause::option_ext::OptionExt;
 use rootcause::prelude::*;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::time::{Duration, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -29,6 +30,7 @@ pub struct RemoteV3AnisetteProvider {
     storage: Box<dyn SideloadingStorage>,
     serial_number: String,
     client: reqwest::Client,
+    client_info: tokio::sync::OnceCell<AnisetteClientInfo>,
 }
 
 impl RemoteV3AnisetteProvider {
@@ -48,7 +50,10 @@ impl RemoteV3AnisetteProvider {
             url: url.to_string(),
             storage,
             serial_number,
+            client_info: tokio::sync::OnceCell::new(),
             client: reqwest::ClientBuilder::new()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("Failed to build HTTP client")?,
         })
@@ -133,10 +138,41 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
     }
 
     async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report> {
-        Ok(AnisetteClientInfo {
-            client_info: "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".to_string(),
-            user_agent: "akd/1.0 CFNetwork/808.1.4".to_string(),
-        })
+        self.client_info
+            .get_or_try_init(|| async {
+                let profile = std::env::var("SIDEY_ANISETTE_CLIENT_PROFILE")
+                    .unwrap_or_else(|_| "october".to_string());
+                let (client_info, user_agent) = match profile.as_str() {
+                    // iLoader v2.4.2 selected this profile in the caller (7364ae6).
+                    "iloader-2.4.2" => (
+                        "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+                        "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0",
+                    ),
+                    "october" => (
+                        "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+                        "akd/1.0 CFNetwork/808.1.4",
+                    ),
+                    "provider" => {
+                        #[derive(Deserialize)]
+                        struct ProviderClientInfo {
+                            client_info: String,
+                            user_agent: String,
+                        }
+                        let metadata = self.client
+                            .get(format!("{}/v3/client_info", self.url))
+                            .send().await?.error_for_status()?
+                            .json::<ProviderClientInfo>().await?;
+                        HeaderValue::from_str(&metadata.client_info)?;
+                        HeaderValue::from_str(&metadata.user_agent)?;
+                        return Ok(AnisetteClientInfo {
+                            client_info: metadata.client_info,
+                            user_agent: metadata.user_agent,
+                        });
+                    }
+                    _ => return Err(report!("Unrecognized anisette client profile")),
+                };
+                Ok(AnisetteClientInfo { client_info: client_info.to_owned(), user_agent: user_agent.to_owned() })
+            }).await.cloned()
     }
 
     fn needs_provisioning(&self) -> Result<bool, Report> {
@@ -156,8 +192,16 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
 
 impl RemoteV3AnisetteProvider {
     async fn get_state(&mut self, gs: Arc<GrandSlam>) -> Result<&mut AnisetteState, Report> {
+        let state_key = format!(
+            "anisette_state_{}",
+            hex::encode(Sha256::digest(self.url.as_bytes()))
+        );
         if self.state.is_none() {
-            if let Ok(Some(state)) = &self.storage.retrieve_data("anisette_state") {
+            let mut stored = self.storage.retrieve_data(&state_key)?;
+            if stored.is_none() && self.url == "http://127.0.0.1:6970" {
+                stored = self.storage.retrieve_data("anisette_state")?;
+            }
+            if let Some(state) = stored.as_deref() {
                 if let Ok(state) = plist::from_bytes(state) {
                     info!("Loaded existing anisette state");
                     self.state = Some(state);
@@ -181,8 +225,7 @@ impl RemoteV3AnisetteProvider {
         let buf = Vec::new();
         let mut writer = std::io::BufWriter::new(buf);
         plist::to_writer_xml(&mut writer, &state)?;
-        self.storage
-            .store_data("anisette_state", &writer.into_inner()?)?;
+        self.storage.store_data(&state_key, &writer.into_inner()?)?;
 
         Ok(state)
     }

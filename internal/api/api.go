@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"time"
 
@@ -34,10 +33,8 @@ type Server struct {
 	// rejected before the body can exhaust the artifact volume.
 	maxArtifactBytes int64
 	now              func() time.Time
-	// enrollCIDRs gates POST /api/v1/devices/enroll by source network
-	// (Phase 6 one-tap pairing). enrollLimit rate-limits it per IP.
-	enrollCIDRs []*net.IPNet
-	enrollLimit *ipLimiter
+	enrollLimit      *ipLimiter
+	loginLimit       *ipLimiter
 }
 
 func NewServer(pool *pgxpool.Pool, logger *slog.Logger, auditClient *audit.Client, jobService *jobs.Service, artifactStore *artifacts.Store, adminKey string) *Server {
@@ -50,10 +47,6 @@ func NewServerWithLimits(pool *pgxpool.Pool, logger *slog.Logger, auditClient *a
 	if maxArtifactBytes <= 0 {
 		maxArtifactBytes = defaultMaxArtifactBytes
 	}
-	cidrs, err := parseEnrollCIDRs("")
-	if err != nil {
-		cidrs = nil
-	}
 	return &Server{
 		pool:             pool,
 		logger:           logger,
@@ -63,26 +56,14 @@ func NewServerWithLimits(pool *pgxpool.Pool, logger *slog.Logger, auditClient *a
 		adminKey:         adminKey,
 		maxArtifactBytes: maxArtifactBytes,
 		now:              time.Now,
-		enrollCIDRs:      cidrs,
 		enrollLimit:      newIPLimiter(10, time.Minute),
+		loginLimit:       newIPLimiter(10, time.Minute),
 	}
 }
 
 // defaultMaxArtifactBytes allows IPAs up to 4 GiB. Configure a smaller value
 // via SIDEY_MAX_ARTIFACT_BYTES when the deployment imposes a tighter limit.
 const defaultMaxArtifactBytes int64 = 4 << 30
-
-// SetEnrollCIDRs overrides the default enrollment source allow-list
-// (SIDEY_ENROLL_CIDRS, comma-separated). An invalid list is rejected and
-// the previous list kept, so a typo cannot silently open enrollment.
-func (s *Server) SetEnrollCIDRs(csv string) error {
-	cidrs, err := parseEnrollCIDRs(csv)
-	if err != nil {
-		return err
-	}
-	s.enrollCIDRs = cidrs
-	return nil
-}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -91,17 +72,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/config", s.handleConfig)
 	mux.HandleFunc("GET /api/v1/server-identity", s.handleServerIdentity)
 	mux.HandleFunc("POST /api/v1/devices/enroll", s.handleEnrollDevice)
+	mux.Handle("GET /api/v1/admin/usb-pairing", s.admin(s.handleWebUSBPairing))
+	mux.HandleFunc("POST /api/v1/dashboard/session", s.handleDashboardLogin)
+	mux.HandleFunc("DELETE /api/v1/dashboard/session", s.handleDashboardLogout)
+	mux.Handle("POST /api/v1/admin/pairing-codes", s.admin(s.handleCreatePairingCode))
 	fileServer := http.FileServerFS(webassets.Sub)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if s.adminKey != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     "sidey_session",
-				Value:    s.adminKey,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteLaxMode,
-			})
-		}
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		fileServer.ServeHTTP(w, r)
 	})
@@ -109,6 +85,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/admin/enrolment-tokens", s.admin(s.handleCreateEnrolmentToken))
 
 	mux.Handle("POST /api/v1/admin/apple-accounts/credentials", s.admin(s.handleUpdateAppleCredentials))
+	mux.Handle("GET /api/v1/admin/apple-accounts/2fa-prompts", s.adminOrToken("control", s.handleListSigningPrompts))
 	mux.Handle("POST /api/v1/admin/apple-accounts/2fa-code", s.adminOrToken("control", s.handleSubmit2FACode))
 	mux.Handle("POST /api/v1/admin/apple-app-ids", s.admin(s.handleManageAppIDs))
 	mux.Handle("DELETE /api/v1/admin/apple-accounts/{id}", s.admin(s.handleDeleteAppleAccount))
@@ -158,6 +135,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/dashboard/accounts", s.adminOrToken("read", s.handleListAccounts))
 	mux.Handle("GET /api/v1/dashboard/certificates", s.adminOrToken("read", s.handleListCertificates))
 	mux.Handle("GET /api/v1/dashboard/deployments", s.adminOrToken("read", s.handleListDeployments))
+	mux.Handle("PATCH /api/v1/admin/deployments/{id}/auto-update", s.admin(s.handleSetDeploymentAutoUpdate))
+	mux.Handle("PUT /api/v1/admin/deployments/{id}/github-source", s.admin(s.handleSetGitHubUpdateSource))
+	mux.Handle("DELETE /api/v1/admin/deployments/{id}/github-source", s.admin(s.handleSetGitHubUpdateSource))
 	mux.Handle("GET /api/v1/dashboard/refresh", s.adminOrToken("read", s.handleListRefresh))
 	mux.Handle("GET /api/v1/dashboard/updates", s.adminOrToken("read", s.handleListUpdates))
 	mux.Handle("GET /api/v1/admin/store/subscriptions", s.adminOrToken("read", s.handleListSubscriptions))
@@ -214,10 +194,7 @@ func (s *Server) checkAdmin(r *http.Request) bool {
 	if key, ok := bearerToken(r); ok && auth.ConstantTimeEqual(key, s.adminKey) {
 		return true
 	}
-	if cookie, err := r.Cookie("sidey_session"); err == nil && auth.ConstantTimeEqual(cookie.Value, s.adminKey) {
-		return true
-	}
-	return false
+	return s.validDashboardSession(r)
 }
 
 // adminOrToken grants access to the admin key or to a device token carrying
@@ -342,6 +319,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	// is configured.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured": s.adminKey != "",
+		"signed_in":  s.adminKey != "" && s.checkAdmin(r),
 	})
 }
-

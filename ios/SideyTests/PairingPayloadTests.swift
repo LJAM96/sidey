@@ -19,10 +19,14 @@ import Testing
         #expect(PairingPayload.parse(input) == nil)
     }
 
-    @Test func jsonWithoutTokenTreatedAsOpaqueString() {
-        // Documents current behavior: anything unparseable is passed through
-        // as a bare token rather than rejected.
-        let payload = PairingPayload.parse(#"{"v":1,"url":"http://x"}"#)
-        #expect(payload?.token == #"{"v":1,"url":"http://x"}"#)
+    @Test func malformedPayloadIsRejected() {
+        #expect(PairingPayload.parse(#"{"v":1,"url":"http://x"}"#) == nil)
+    }
+
+    @Test func dashboardCodeIsRedeemed() {
+        let payload = PairingPayload.parse(#"{"v":2,"url":"https://sidey.example","code":"abc123"}"#)
+        #expect(payload?.url == "https://sidey.example")
+        #expect(payload?.token == "abc123")
+        #expect(payload?.isCode == true)
     }
 }

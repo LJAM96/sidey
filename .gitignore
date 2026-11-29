@@ -1,10 +1,10 @@
 target/
 
 # Local Go build artifacts (named after the cmd/ package when built in-place).
-signing-worker
-control-plane
-device-service
-sideyctl
+/signing-worker
+/control-plane
+/device-service
+/sideyctl
 
 # Deployment variables (may later hold TS_AUTHKEY).
 deploy/.env
@@ -24,3 +24,4 @@ DerivedData/
 *.moved-aside
 *.hmap
 *.ipa
+/dist/

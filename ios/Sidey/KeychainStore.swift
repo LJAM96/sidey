@@ -40,7 +40,7 @@ enum KeychainStore {
             delete(account: serverIDAccount)
             return
         }
-        save(id, account: serverIDAccount)
+        _ = save(id, account: serverIDAccount)
     }
 
     /// Known-servers JSON (see KnownServers). Retained across Forget so a

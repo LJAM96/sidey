@@ -14,8 +14,8 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S sidey \
     && adduser -u 10001 -S sidey -G sidey \
-    && mkdir -p /var/lib/sidey/artifacts /run/sidey \
-    && chown -R 10001:10001 /var/lib/sidey/artifacts /run/sidey
+    && mkdir -p /var/lib/sidey/artifacts /var/lib/sidey/signing-worker /run/sidey \
+    && chown -R 10001:10001 /var/lib/sidey /run/sidey
 COPY --from=builder /out/control-plane /usr/local/bin/control-plane
 USER 10001:10001
 EXPOSE 8080
