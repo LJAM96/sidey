@@ -57,6 +57,50 @@ type dueDeployment struct {
 	SignedArtifactID string
 	AccountID        string
 	AppleID          string
+	Platform         string
+	// tvOS network target recorded at pairing time. Scheduled tvOS
+	// refreshes must carry these through job parameters: the device
+	// service defaults a missing platform to ios, which would route an
+	// Apple TV renewal through the iOS orchestration.
+	DeviceIP         string
+	DevicePort       int
+	DeviceIdentifier string
+}
+
+// refreshParams builds the job parameters shared by the normal schedule
+// and the expiry guard. Platform (and, for tvOS, the network target)
+// are first-class: the device service selects its installer from
+// params.platform and must never have to guess it.
+func refreshParams(d dueDeployment) ([]byte, error) {
+	platform := d.Platform
+	if platform == "" {
+		platform = "ios"
+	}
+	params := map[string]any{
+		"deployment_id":               d.ID.String(),
+		"source_artifact_id":          d.SourceArtifactID,
+		"previous_signed_artifact_id": d.SignedArtifactID,
+		"apple_account_id":            d.AccountID,
+		"apple_id":                    d.AppleID,
+		"udid":                        d.Udid,
+		"device_udid":                 d.Udid,
+		"platform":                    platform,
+		"device_name":                 d.DeviceName,
+		"expiry_at":                   d.ExpiryAt.UTC().Format(time.RFC3339),
+		"artifact_id":                 d.SourceArtifactID,
+	}
+	if platform == "tvos" {
+		if d.DeviceIP != "" {
+			params["device_ip"] = d.DeviceIP
+		}
+		if d.DevicePort != 0 {
+			params["device_port"] = d.DevicePort
+		}
+		if d.DeviceIdentifier != "" {
+			params["device_identifier"] = d.DeviceIdentifier
+		}
+	}
+	return json.Marshal(params)
 }
 
 type Service struct {
@@ -92,12 +136,17 @@ func (s *Service) dueDeployments(ctx context.Context) ([]dueDeployment, error) {
 		       sa.source_artifact_id::text AS source_artifact_id,
 		       COALESCE(ir.signed_artifact_id::text, '') AS signed_artifact_id,
 		       acc.id::text AS account_id,
-		       COALESCE(acc.label, '') AS apple_id
+		       COALESCE(acc.label, '') AS apple_id,
+		       COALESCE(d.platform, 'ios') AS platform,
+		       COALESCE(tpt.address, '') AS device_ip,
+		       COALESCE(tpt.port, 0) AS device_port,
+		       COALESCE(tpt.identifier, '') AS device_identifier
 		FROM deployments dep
 		JOIN installation_records ir ON ir.deployment_id = dep.id
 		JOIN devices d ON d.id = dep.device_id
 		JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
 		JOIN apple_accounts acc ON acc.id = sa.account_id
+		LEFT JOIN tvos_pairing_targets tpt ON tpt.device_id = d.id
 		WHERE d.agent_id IS NOT NULL
 		  AND (d.platform = 'tvos' OR d.last_connected_at >= now() - interval '3 minutes')
 		  AND COALESCE(dep.next_refresh_due_at, ir.provisioning_expiry_at - $1::interval) <= now()
@@ -113,7 +162,8 @@ func (s *Service) dueDeployments(ctx context.Context) ([]dueDeployment, error) {
 		var d dueDeployment
 		var expiryAt *time.Time
 		if err := rows.Scan(&d.ID, &d.DeviceID, &d.Udid, &d.DeviceName, &d.DueAt, &expiryAt,
-			&d.SourceArtifactID, &d.SignedArtifactID, &d.AccountID, &d.AppleID); err != nil {
+			&d.SourceArtifactID, &d.SignedArtifactID, &d.AccountID, &d.AppleID,
+			&d.Platform, &d.DeviceIP, &d.DevicePort, &d.DeviceIdentifier); err != nil {
 			return nil, err
 		}
 		if expiryAt != nil {
@@ -220,17 +270,7 @@ func (s *Service) createRefreshJob(ctx context.Context, d dueDeployment) int {
 	dueDay := d.DueAt.UTC().Format("2006-01-02")
 	expiryDay := d.ExpiryAt.UTC().Format("2006-01-02")
 	key := fmt.Sprintf("refresh:%s:%s:%s", d.ID, dueDay, expiryDay)
-	params, err := json.Marshal(map[string]any{
-		"deployment_id":               d.ID.String(),
-		"source_artifact_id":          d.SourceArtifactID,
-		"previous_signed_artifact_id": d.SignedArtifactID,
-		"apple_account_id":            d.AccountID,
-		"apple_id":                    d.AppleID,
-		"udid":                        d.Udid,
-		"device_name":                 d.DeviceName,
-		"expiry_at":                   d.ExpiryAt.UTC().Format(time.RFC3339),
-		"artifact_id":                 d.SourceArtifactID,
-	})
+	params, err := refreshParams(d)
 	if err != nil {
 		s.logger.Warn("refresh params marshal failed", "deployment", d.ID, "error", err)
 		return 0
@@ -287,12 +327,17 @@ func (s *Service) expiryGuard(ctx context.Context) (int, error) {
 		       sa.source_artifact_id::text AS source_artifact_id,
 		       COALESCE(ir.signed_artifact_id::text, '') AS signed_artifact_id,
 		       acc.id::text AS account_id,
-		       COALESCE(acc.label, '') AS apple_id
+		       COALESCE(acc.label, '') AS apple_id,
+		       COALESCE(d.platform, 'ios') AS platform,
+		       COALESCE(tpt.address, '') AS device_ip,
+		       COALESCE(tpt.port, 0) AS device_port,
+		       COALESCE(tpt.identifier, '') AS device_identifier
 		FROM deployments dep
 		JOIN installation_records ir ON ir.deployment_id = dep.id
 		JOIN devices d ON d.id = dep.device_id
 		JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
 		JOIN apple_accounts acc ON acc.id = sa.account_id
+		LEFT JOIN tvos_pairing_targets tpt ON tpt.device_id = d.id
 		WHERE d.agent_id IS NOT NULL
 		  AND (d.platform = 'tvos' OR d.last_connected_at >= now() - interval '3 minutes')
 		  AND ir.provisioning_expiry_at IS NOT NULL
@@ -313,7 +358,8 @@ func (s *Service) expiryGuard(ctx context.Context) (int, error) {
 	for rows.Next() {
 		var d dueDeployment
 		if err := rows.Scan(&d.ID, &d.DeviceID, &d.Udid, &d.DeviceName, &d.ExpiryAt,
-			&d.SourceArtifactID, &d.SignedArtifactID, &d.AccountID, &d.AppleID); err != nil {
+			&d.SourceArtifactID, &d.SignedArtifactID, &d.AccountID, &d.AppleID,
+			&d.Platform, &d.DeviceIP, &d.DevicePort, &d.DeviceIdentifier); err != nil {
 			s.logger.Warn("expiry guard scan failed", "error", err)
 			continue
 		}
@@ -322,17 +368,7 @@ func (s *Service) expiryGuard(ctx context.Context) (int, error) {
 		// the same day.
 		expiryDay := d.ExpiryAt.UTC().Format("2006-01-02")
 		key := fmt.Sprintf("refresh-guard:%s:%s", d.ID, expiryDay)
-		params, err := json.Marshal(map[string]any{
-			"deployment_id":               d.ID.String(),
-			"source_artifact_id":          d.SourceArtifactID,
-			"previous_signed_artifact_id": d.SignedArtifactID,
-			"apple_account_id":            d.AccountID,
-			"apple_id":                    d.AppleID,
-			"udid":                        d.Udid,
-			"device_name":                 d.DeviceName,
-			"expiry_at":                   d.ExpiryAt.UTC().Format(time.RFC3339),
-			"artifact_id":                 d.SourceArtifactID,
-		})
+		params, err := refreshParams(d)
 		if err != nil {
 			continue
 		}

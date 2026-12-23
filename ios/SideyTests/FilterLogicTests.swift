@@ -43,18 +43,21 @@ private func storeApp(name: String, bundle: String, source: String) -> StoreApp 
 
 @Suite @MainActor struct HomeLogicTests {
     @Test func attentionAndExpiringClassification() {
-        let soon = RefreshEntry(id: "a", deviceName: "P", udid: "u",
+        let soon = RefreshEntry(id: "a", deviceName: "P", udid: "u", platform: "ios",
                                 profileExpiry: Date.now.addingTimeInterval(3 * 86400),
                                 nextDue: nil, lastResult: "failed", lastError: "",
                                 jobState: "", appName: "A", bundleID: "com.a",
-                                signState: "", installState: "", appleID: "")
-        let later = RefreshEntry(id: "b", deviceName: "P", udid: "u",
+                                signState: "", installState: "", appleID: "",
+                                verificationState: "", verifiedAt: nil)
+        let later = RefreshEntry(id: "b", deviceName: "P", udid: "u", platform: "ios",
                                  profileExpiry: Date.now.addingTimeInterval(30 * 86400),
                                  nextDue: nil, lastResult: "ok", lastError: "",
                                  jobState: "", appName: "B", bundleID: "com.b",
-                                 signState: "", installState: "", appleID: "")
-        let (expiring, attention) = HomeModel.classify([later, soon])
+                                 signState: "", installState: "", appleID: "",
+                                 verificationState: "verified", verifiedAt: nil)
+        let (expiring, attention, unverified) = HomeModel.classify([later, soon])
         #expect(expiring.map { $0.id } == ["a"])
         #expect(attention.map { $0.id } == ["a"])
+        #expect(unverified.isEmpty)
     }
 }

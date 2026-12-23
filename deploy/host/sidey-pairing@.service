@@ -1,8 +1,13 @@
 [Unit]
 Description=Sidey WebUSB pairing session
+# The helper stops the tunnel itself before opening the USB session and
+# starts it again at the end. Do not use Conflicts= here: it is bidirectional,
+# so restarting the tunnel would terminate the still-running pairing session.
 
 [Service]
 EnvironmentFile=/etc/sidey/device.env
+Environment=SIDEY_TUNNEL_SERVICE=sidey-wireless-tunnel.service
+ExecStartPre=/usr/bin/rm -f /run/sidey/pairing-active
 ExecStart=/opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/pair-device.py --browser
 StandardInput=socket
 StandardOutput=socket
@@ -10,3 +15,4 @@ StandardError=journal
 RuntimeMaxSec=180
 NoNewPrivileges=yes
 UMask=0077
+ExecStopPost=/usr/bin/rm -f /run/sidey/pairing-active

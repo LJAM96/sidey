@@ -6,9 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +19,7 @@ const pairingSessionLimit = 3 * time.Minute
 var webUSBSession sync.Mutex
 
 func (s *Server) handleWebUSBPairing(w http.ResponseWriter, r *http.Request) {
-	if !pairingOriginMatches(r) {
+	if !sameHTTPSOrigin(r) {
 		s.writeError(w, http.StatusForbidden, "open pairing from the HTTPS Sidey dashboard")
 		return
 	}
@@ -55,13 +53,6 @@ func (s *Server) handleWebUSBPairing(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	server.ServeHTTP(w, r)
-}
-
-func pairingOriginMatches(r *http.Request) bool {
-	origin, err := url.Parse(r.Header.Get("Origin"))
-	return err == nil && origin.Scheme == "https" && origin.User == nil &&
-		origin.Path == "" && origin.RawQuery == "" && origin.Fragment == "" &&
-		strings.EqualFold(origin.Host, r.Host)
 }
 
 func relayPairing(ws *websocket.Conn, local net.Conn) {

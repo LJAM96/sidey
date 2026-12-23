@@ -6,7 +6,7 @@ Use a Debian or Ubuntu Linux host with systemd, Docker Compose, Python 3.12, usb
 
 1. Use the same Sidey revision for the repository, Compose images, and device-service package. Build the device-service package on the target Linux architecture with `packaging/systemd/build-device-package.sh <version>` or use the matching CI artifact. Verify the accompanying SHA-256 checksum.
 2. Create the `sidey` system group with GID 10001. Extract the archive in `/opt/sidey/releases` and point `/opt/sidey/current` at the extracted directory. Create a Python 3.12 virtual environment at `/opt/sidey/venv-pmd3` and install the locked dependencies using `/opt/sidey/venv-pmd3/bin/pip install --require-hashes -r /opt/sidey/current/requirements.lock`.
-3. Install the packaged `.service` and `.socket` files in `/etc/systemd/system`, install `sidey.conf` in `/etc/tmpfiles.d`, run `systemd-tmpfiles --create /etc/tmpfiles.d/sidey.conf`, and reload systemd. Copy the packaged `device.env.example` to `/etc/sidey/device.env`. Fill in the iPhone's UDID, reachable IP address and RemotePairing port.
+3. Install the packaged `.service` and `.socket` files in `/etc/systemd/system`, install `sidey.conf` in `/etc/tmpfiles.d`, run `systemd-tmpfiles --create /etc/tmpfiles.d/sidey.conf`, and reload systemd. Copy the packaged `device.env.example` to `/etc/sidey/device.env`. Fill in the iPhone's UDID and reachable LAN or tailnet IP address. `SIDEY_PAIRING_PORT` is an optional hint: on a tailnet the tunnel uses the RemotePairing port advertised by the phone and remembers it after the first successful connection; on a flat LAN it can use the CoreDevice proxy over TCP 62078.
 4. Choose direct USB, browser WebUSB, or Linux USB/IP for initial pairing. Follow the [initial pairing guide](../pairing/initial-pairing-options.md). WebUSB pairing runs from the dashboard after the control plane and HTTPS gateway are up.
 
 ## Start and validate
@@ -16,8 +16,14 @@ Use a Debian or Ubuntu Linux host with systemd, Docker Compose, Python 3.12, usb
 
 2. From the repository root, run the base and Oracle overlays with `docker compose -f deploy/compose.yaml -f deploy/compose.oracle.yaml up -d --build postgres migrate control-plane gateway`. Wait for the control plane to become healthy.
 3. Issue a one-time enrollment token using `POST /api/v1/admin/enrolment-tokens` with the administrator bearer key and JSON body `{"label":"Signing worker","role":"signing-worker"}`. Set `SIDEY_SIGNING_WORKER_TOKEN` for first boot. Add `anisette signing-worker` to the same Compose command. If using an approved remote primary instead, set `SIDEY_ANISETTE_URL`. The worker accepts up to three comma-separated HTTPS fallback URLs through `SIDEY_ANISETTE_FALLBACK_URLS`. It selects a reachable provider before starting an Apple sign-in. Keep the same provider during a sign-in attempt.
-4. Enable `sidey-pairing.socket` if using WebUSB. Complete initial pairing, then start `sidey-wireless-tunnel` and `sidey-device` with systemd. Open the dashboard over HTTPS, sign in, and check that the device appears. Use **Pair iOS app** to create a five-minute, single-use companion pairing code.
+4. Enable `sidey-pairing.socket` if using WebUSB. Complete initial pairing from the dashboard; the pairing helper pauses `sidey-wireless-tunnel` for the session and starts it again when the session ends. Enable `sidey-wireless-tunnel` and `sidey-device` with systemd. Open the dashboard over HTTPS, sign in, and check that the device appears. Use **Pair iOS app** to create a five-minute, single-use companion pairing code.
 5. Upload a small development IPA you control and deploy it from the dashboard. Respond to any active verification prompt. Check that the install reaches **Verified**, then open the app on the device. The `iloader-2.4.2` sign-in profile is the deployment default. To compare authenticated behavior, select `october` or `provider` through `SIDEY_ANISETTE_CLIENT_PROFILE` and recreate the worker. Pin a qualified `SIDEY_ANISETTE_IMAGE` digest for a local provider. Provider state is stored separately from the certificate key.
+
+## Sign in through Tailscale Serve
+
+For a private tailnet deployment, configure the control plane with `SIDEY_TAILSCALE_LOGIN` set to the administrator’s exact Tailscale login and `SIDEY_TAILSCALE_SOCKET` set to an absolute Unix socket path such as `/run/sidey-serve/dashboard.sock`. Create the parent directory with mode 0700 for the control-plane UID and mount it into only the control-plane container. Run Tailscale Serve as root or as the socket owner, then point the dashboard’s HTTPS route at `unix:/run/sidey-serve/dashboard.sock`.
+
+Keep `SIDEY_ADMIN_API_KEY` configured. It signs browser sessions and supports administrative API clients and manual recovery. Tailscale sign-in is available to the configured account through Serve.
 
 ## Automatic signing and app updates
 

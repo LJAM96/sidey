@@ -120,7 +120,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 // one, alongside the state of its most recent refresh job.
 func (s *Server) handleListRefresh(w http.ResponseWriter, r *http.Request) {
 	s.queryTable(w, r, `
-		SELECT d.device_name, d.udid, a.name AS agent_name,
+		SELECT d.device_name, d.udid, COALESCE(d.platform, 'ios') AS platform, a.name AS agent_name,
 		       dep.id AS deployment_id,
 		       COALESCE(dep.refresh_policy->'auto_update' = 'true'::jsonb, false) AS auto_update,
 		       COALESCE(github.repository, '') AS github_repository,
@@ -130,6 +130,7 @@ func (s *Server) handleListRefresh(w http.ResponseWriter, r *http.Request) {
 		       github.last_checked_at AS github_last_checked_at,
 		       COALESCE(github.last_error, '') AS github_last_error,
 		       ir.provisioning_expiry_at AS profile_expiry_at,
+		       ir.verified_at, COALESCE(ir.verification_state, 'unknown') AS verification_state,
 		       dep.next_refresh_due_at,
 		       dep.last_refresh_at, dep.last_refresh_result, dep.last_refresh_error,
 		       j.state AS refresh_job_state, j.attempt, j.error_category,

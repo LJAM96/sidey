@@ -101,14 +101,18 @@ func TestRefreshCompletedUsesReportedExpiry(t *testing.T) {
 	// refresh must be scheduled lead-window before it.
 	var storedExpiry time.Time
 	var nextDue time.Time
+	var state string
 	if err := pool.QueryRow(t.Context(),
-		`SELECT ir.provisioning_expiry_at, dep.next_refresh_due_at
+		`SELECT ir.provisioning_expiry_at, dep.next_refresh_due_at, ir.verification_state
 		 FROM installation_records ir JOIN deployments dep ON dep.id = ir.deployment_id
-		 WHERE ir.deployment_id = $1`, depID).Scan(&storedExpiry, &nextDue); err != nil {
+		 WHERE ir.deployment_id = $1`, depID).Scan(&storedExpiry, &nextDue, &state); err != nil {
 		t.Fatal(err)
 	}
 	if !storedExpiry.Equal(reported) {
 		t.Fatalf("recorded expiry %s != reported %s", storedExpiry, reported)
+	}
+	if state != jobs.VerificationVerified {
+		t.Fatalf("verification_state = %q, want verified", state)
 	}
 	wantDue := reported.Add(-48 * time.Hour)
 	if !nextDue.Equal(wantDue) {
@@ -116,32 +120,176 @@ func TestRefreshCompletedUsesReportedExpiry(t *testing.T) {
 	}
 }
 
-// TestRefreshFallbackWindowWithoutExpiry covers the legacy path: a refresh
-// completing without a reported profile expiry falls back to the assumed
-// free-team validity window (7 days) so the deployment is still scheduled.
-func TestRefreshFallbackWindowWithoutExpiry(t *testing.T) {
+// TestRefreshWithoutReportedExpiryIsUnverified covers the corrected
+// legacy path: a refresh completing without a reported profile expiry
+// must NOT be recorded as verified from an assumed validity window.
+// The previous expiry and verified_at are left untouched, the record is
+// marked installed_unverified, and the next attempt is due after a
+// bounded retry delay instead of expiry-minus-lead.
+func TestRefreshWithoutReportedExpiryIsUnverified(t *testing.T) {
 	truncate(t)
 	_, apiKey := enrolAgent(t, "refresh-2")
 	deviceID := reportDevice(t, apiKey, "00008120-40000000000202")
 	depID := newDeployment(t, deviceID, "fallback")
+	oldExpiry := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	if _, err := pool.Exec(t.Context(), `
 		INSERT INTO installation_records (deployment_id, provisioning_expiry_at)
-		VALUES ($1, now())`, depID); err != nil {
+		VALUES ($1, $2)`, depID, oldExpiry); err != nil {
 		t.Fatal(err)
 	}
-
+	before := time.Now().UTC()
 	completeRefresh(t, apiKey, deviceID, depID, nil)
+	after := time.Now().UTC()
 
 	var storedExpiry time.Time
-	if err := pool.QueryRow(t.Context(),
-		`SELECT provisioning_expiry_at FROM installation_records WHERE deployment_id = $1`,
-		depID).Scan(&storedExpiry); err != nil {
+	var verifiedAt *time.Time
+	var state, lastResult string
+	var nextDue time.Time
+	if err := pool.QueryRow(t.Context(), `
+		SELECT ir.provisioning_expiry_at, ir.verified_at,
+		       ir.verification_state, dep.last_refresh_result, dep.next_refresh_due_at
+		FROM installation_records ir JOIN deployments dep ON dep.id = ir.deployment_id
+		WHERE ir.deployment_id = $1`, depID).
+		Scan(&storedExpiry, &verifiedAt, &state, &lastResult, &nextDue); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UTC()
-	if storedExpiry.Before(now.Add(6*24*time.Hour)) || storedExpiry.After(now.Add(8*24*time.Hour)) {
-		t.Fatalf("fallback expiry %s outside assumed 7d window %s..%s",
-			storedExpiry, now.Add(6*24*time.Hour), now.Add(8*24*time.Hour))
+	if !storedExpiry.Equal(oldExpiry) {
+		t.Fatalf("unverified refresh must not rewrite expiry: got %s want %s", storedExpiry, oldExpiry)
+	}
+	if verifiedAt != nil {
+		t.Fatalf("unverified refresh must not stamp verified_at, got %s", verifiedAt)
+	}
+	if state != jobs.VerificationInstalledUnverified {
+		t.Fatalf("verification_state = %q, want %q", state, jobs.VerificationInstalledUnverified)
+	}
+	if lastResult != "unverified" {
+		t.Fatalf("last_refresh_result = %q, want unverified", lastResult)
+	}
+	// Retry is due roughly unverifiedRetryDelay (24h) after completion —
+	// never derived from an assumed 7-day expiry.
+	if nextDue.Before(before.Add(12*time.Hour)) || nextDue.After(after.Add(36*time.Hour)) {
+		t.Fatalf("unverified retry due %s outside expected window %s..%s", nextDue, before, after)
+	}
+}
+
+// TestRefreshBundleMismatchIsUnverified: a result whose observed bundle
+// does not match the signed artifact's bundle must not verify, even when
+// it carries an expiry.
+func TestRefreshBundleMismatchIsUnverified(t *testing.T) {
+	truncate(t)
+	_, apiKey := enrolAgent(t, "refresh-mismatch")
+	deviceID := reportDevice(t, apiKey, "00008120-40000000000203")
+	depID := newDeployment(t, deviceID, "mismatch")
+	ctx := t.Context()
+	var accountID, sourceID, signedID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO apple_accounts (label) VALUES ('mismatch-acct') RETURNING id`).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO artifacts (sha256, filename, version, bundle_identifier, platform, quarantine_state)
+		VALUES ($1, 'App.ipa', '1.0', 'com.example.expected', 'ios', 'approved') RETURNING id`,
+		uuid.NewString()).Scan(&sourceID); err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().UTC().Add(5 * 24 * time.Hour).Truncate(time.Second)
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO signed_artifacts (source_artifact_id, device_id, account_id, signed_bundle_identifier, profile_expiry_at)
+		VALUES ($1, $2, $3, 'com.example.expected.TEAM', $4) RETURNING id`,
+		sourceID, deviceID, accountID, expiry).Scan(&signedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO installation_records (deployment_id, provisioning_expiry_at, signed_artifact_id)
+		VALUES ($1, $2, $3)`, depID, time.Now(), signedID); err != nil {
+		t.Fatal(err)
+	}
+	completeRefresh(t, apiKey, deviceID, depID, map[string]any{
+		"status":                   "verified",
+		"verified":                 true,
+		"signed_bundle_identifier": "com.example.other.TEAM",
+		"profile_expiry_at":        time.Now().UTC().Add(96 * time.Hour).Format(time.RFC3339),
+		"signed_artifact_id":       signedID.String(),
+	})
+	var state string
+	var verifiedAt *time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT verification_state, verified_at FROM installation_records WHERE deployment_id = $1`,
+		depID).Scan(&state, &verifiedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != jobs.VerificationInstalledUnverified || verifiedAt != nil {
+		t.Fatalf("bundle mismatch must stay unverified: state=%q verified_at=%v", state, verifiedAt)
+	}
+}
+
+// TestSchedulerDispatchesTvosRefreshWithPlatformAndTarget is the
+// regression test for the tvOS routing bug: a due tvOS deployment must
+// produce a refresh job whose parameters carry platform=tvos plus the
+// paired network target, so the device service cannot default it to the
+// iOS installer.
+func TestSchedulerDispatchesTvosRefreshWithPlatformAndTarget(t *testing.T) {
+	truncate(t)
+	ctx := t.Context()
+	_, apiKey := enrolAgent(t, "tvos-sched")
+	deviceID := reportDevicePlatform(t, apiKey, "TVOS-UDID-0001", "tvos")
+	depID := newDeployment(t, deviceID, "tvos")
+	var accountID, sourceID, signedID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO apple_accounts (label) VALUES ('tvos-acct') RETURNING id`).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO artifacts (sha256, filename, version, bundle_identifier, platform, quarantine_state)
+		VALUES ($1, 'TvApp.ipa', '1.0', 'com.example.tvapp', 'tvos', 'approved') RETURNING id`,
+		uuid.NewString()).Scan(&sourceID); err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO signed_artifacts (source_artifact_id, device_id, account_id, signed_bundle_identifier, profile_expiry_at)
+		VALUES ($1, $2, $3, 'com.example.tvapp.TEAM', $4) RETURNING id`,
+		sourceID, deviceID, accountID, expiry).Scan(&signedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO installation_records (deployment_id, provisioning_expiry_at, signed_artifact_id)
+		VALUES ($1, $2, $3)`, depID, expiry, signedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tvos_pairing_targets (device_id, address, port, identifier)
+		VALUES ($1, '100.64.1.50', 49152, 'pairing-id-42')`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	sched := scheduler.NewService(pool, server.logger, server.jobs, server.audit, scheduler.DefaultLead)
+	created, err := sched.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created < 1 {
+		t.Fatalf("scheduler created %d jobs for due tvOS deployment, want >= 1", created)
+	}
+	var paramsRaw []byte
+	if err := pool.QueryRow(ctx, `
+		SELECT parameters FROM jobs
+		WHERE job_type = 'refresh' AND device_id = $1
+		ORDER BY created_at DESC LIMIT 1`, deviceID).Scan(&paramsRaw); err != nil {
+		t.Fatalf("no refresh job for tvOS device: %v", err)
+	}
+	var params map[string]any
+	if err := json.Unmarshal(paramsRaw, &params); err != nil {
+		t.Fatal(err)
+	}
+	if params["platform"] != "tvos" {
+		t.Fatalf("refresh params platform = %v, want tvos (params: %s)", params["platform"], paramsRaw)
+	}
+	if params["device_ip"] != "100.64.1.50" || params["device_identifier"] != "pairing-id-42" {
+		t.Fatalf("tvOS network target lost in dispatch: %v", params)
+	}
+	if port, ok := params["device_port"].(float64); !ok || int(port) != 49152 {
+		t.Fatalf("tvOS device_port = %v, want 49152", params["device_port"])
+	}
+	if params["device_udid"] != "TVOS-UDID-0001" {
+		t.Fatalf("refresh params device_udid = %v", params["device_udid"])
 	}
 }
 

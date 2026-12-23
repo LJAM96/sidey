@@ -12,6 +12,10 @@ deploy/.env
 # Python caches and build outputs.
 scripts/__pycache__/
 
+# Svelte dashboard dependencies (built output under web/v2/ IS tracked:
+# the Go binary embeds it; CI fails if it drifts from web-src/).
+web-src/node_modules/
+
 # Operational Phase B transport-test evidence (large binaries/logs, not
 # source). Kept locally for the record, never tracked.
 results/phase-b/

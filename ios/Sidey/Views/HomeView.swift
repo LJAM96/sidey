@@ -18,14 +18,20 @@ final class HomeModel {
     /// Set after a successful load; rows read these, never recompute in body.
     var expiring: [RefreshEntry] = []
     var attention: [RefreshEntry] = []
+    var unverified: [RefreshEntry] = []
+    var health: HealthSummary = HealthSummary.summarize([])
     private var loadGen = 0
 
     /// Pure classification shared by load() and tests: no networking.
-    static func classify(_ entries: [RefreshEntry]) -> (expiring: [RefreshEntry], attention: [RefreshEntry]) {
+    /// `attention` includes expired apps (action required, not just
+    /// "expiring"); `unverified` is installed-but-unconfirmed.
+    static func classify(_ entries: [RefreshEntry]) -> (expiring: [RefreshEntry], attention: [RefreshEntry], unverified: [RefreshEntry]) {
         let expiring = entries
             .filter { ($0.daysToExpiry ?? .max) <= 7 }
             .sorted { ($0.daysToExpiry ?? .max) < ($1.daysToExpiry ?? .max) }
-        return (expiring, entries.filter(\.needsAttention))
+        let attention = entries.filter { $0.health == .attention || $0.health == .expired }
+        let unverified = entries.filter { $0.health == .unverified }
+        return (expiring, attention, unverified)
     }
 
     var signingPrompt: APIClient.SigningPrompt?
@@ -61,10 +67,10 @@ final class HomeModel {
             let classified = Self.classify(e)
             self.expiring = classified.expiring
             self.attention = classified.attention
+            self.unverified = classified.unverified
+            self.health = HealthSummary.summarize(e)
             state = .loaded
-            await ExpiryReminders.sync(items: self.expiring.map {
-                ($0.id, $0.appName.isEmpty ? $0.bundleID : $0.appName, $0.daysToExpiry ?? 0)
-            })
+            await ExpiryReminders.sync(items: ExpiryReminders.reminderItems(for: e))
         } catch {
             guard gen == loadGen else { return }
             // Preserve stale lists on failure when we have them.
@@ -155,6 +161,15 @@ struct HomeView: View {
         }
     }
 
+    private var healthDotKind: StatusDot.Kind {
+        switch model.health.worst {
+        case .healthy: .ok
+        case .expiringSoon, .unknown: .idle
+        case .unverified: .warn
+        case .expired, .attention: .bad
+        }
+    }
+
     private func respond(_ prompt: APIClient.SigningPrompt, answer: String) {
         submitting = true
         Task {
@@ -198,6 +213,12 @@ struct HomeView: View {
                         LabeledContent("Status", value: model.serverOnline ? "Online" : "Unreachable")
                         StatusDot(kind: model.serverOnline ? .ok : .bad)
                     }
+                    HStack {
+                        LabeledContent("App health", value: model.health.headline)
+                        StatusDot(kind: healthDotKind)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("App health: \(model.health.headline)")
                     LabeledContent("Devices", value: "\(model.devices.count)")
                     LabeledContent("Updates available", value: "\(model.pendingUpdates.count)")
                 }
@@ -206,7 +227,9 @@ struct HomeView: View {
                     Section("Needs attention") {
                         ForEach(model.attention) { e in
                             let title = e.appName.isEmpty ? e.bundleID : e.appName
-                            let detail = e.lastError.isEmpty ? e.lastResult : e.lastError
+                            let detail = !e.lastError.isEmpty ? e.lastError
+                                : e.health == .expired ? "Provisioning profile expired — refresh now."
+                                : e.lastResult
                             HStack(alignment: .top) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(title)
@@ -221,6 +244,31 @@ struct HomeView: View {
                             }
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel("\(title), needs attention, \(detail)")
+                        }
+                    }
+                }
+
+                if !model.unverified.isEmpty {
+                    Section("Installed, unverified") {
+                        ForEach(model.unverified) { e in
+                            let title = e.appName.isEmpty ? e.bundleID : e.appName
+                            let detail = e.lastError.isEmpty
+                                ? "Installed, but bundle/expiry confirmation incomplete. Sidey will retry."
+                                : e.lastError
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(title)
+                                        .font(.headline)
+                                    Text(detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                }
+                                Spacer()
+                                StatusDot(kind: .warn)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("\(title), installed but unverified")
                         }
                     }
                 }

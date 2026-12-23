@@ -1,0 +1,18 @@
+[Unit]
+Description=Sidey Apple TV (tvOS) PIN pairing service
+Documentation=https://github.com/LJAM96/sidey
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sidey/device.env
+Environment=SIDEY_TVOS_PAIRING_SOCKET=/run/sidey/tvos-pairing.sock
+ExecStart=/opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/tvos-pair.py --socket /run/sidey/tvos-pairing.sock
+Restart=on-failure
+RestartSec=5
+Group=sidey
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target

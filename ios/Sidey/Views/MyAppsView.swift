@@ -201,10 +201,13 @@ struct DeploymentRow: View {
                 Text(displayVersion).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            if let entry, entry.health == .unverified || entry.health == .attention || entry.health == .expired {
+                StatusDot(kind: entry.health == .unverified ? .warn : .bad)
+            }
             ExpiryBadge(days: entry?.daysToExpiry)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(displayName), \(displayVersion.isEmpty ? "no version" : displayVersion)")
+        .accessibilityLabel("\(displayName), \(displayVersion.isEmpty ? "no version" : displayVersion)\(entry.map { ", \($0.health.label)" } ?? "")")
         .accessibilityHint("Double tap for details")
     }
 
@@ -234,6 +237,8 @@ struct DeploymentDetailView: View {
                 LabeledContent("Policy", value: deployment.updatePolicy.isEmpty ? "—" : deployment.updatePolicy)
             }
             Section("Signing") {
+                LabeledContent("Health", value: entry?.health.label ?? "—")
+                LabeledContent("Verification", value: verificationLabel)
                 LabeledContent("Profile expires", value: entry?.profileExpiry?.shortString ?? "—")
                 LabeledContent("Next refresh", value: entry?.nextDue?.shortString ?? "—")
                 LabeledContent("Last result", value: entry?.lastResult ?? "—")
@@ -279,5 +284,15 @@ struct DeploymentDetailView: View {
 
     private var bundleID: String {
         deployment.currentBundle.isEmpty ? (entry?.bundleID ?? "—") : deployment.currentBundle
+    }
+
+    private var verificationLabel: String {
+        guard let entry else { return "—" }
+        switch entry.verificationState {
+        case "verified": return "Verified\(entry.verifiedAt.map { " \($0.shortString)" } ?? "")"
+        case "installed_unverified": return "Installed, unverified"
+        case "unknown": return "Unknown"
+        default: return entry.isUnverified ? "Installed, unverified" : "—"
+        }
     }
 }

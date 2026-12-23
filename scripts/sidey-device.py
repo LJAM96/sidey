@@ -82,6 +82,7 @@ LIVECONTAINER_PUSH = os.environ.get(
 INSTALLED_APPS_SCRIPT = os.environ.get(
     "SIDEY_INSTALLED_APPS_SCRIPT", str(REPO_DIR / "scripts/installed-apps.py"))
 RSD_ENDPOINT_FILE = os.environ.get("SIDEY_RSD_ENDPOINT_FILE", "/run/sidey/rsd-endpoint")
+PAIRING_MARKER = Path(os.environ.get("SIDEY_PAIRING_MARKER", "/run/sidey/pairing-active"))
 WIRELESS_BIN = os.environ.get("SIDEY_WIRELESS_BIN", str(REPO_DIR / "third_party/isideload/target/release/wireless"))
 ENABLE_TVOS = os.environ.get("SIDEY_ENABLE_TVOS") == "1"
 
@@ -417,26 +418,48 @@ def build_inventory(cp):
 # Intent (job) execution
 # --------------------------------------------------------------------------
 
+def _normalize_platform(value):
+    name = str(value or "").strip().lower()
+    if name in ("tvos", "apple tv", "appletv", "apple_tv"):
+        return "tvos"
+    if name in ("ios", "iphone", "ipad", "ipados"):
+        return "ios"
+    return name
+
+
 def _job_target(job):
-    """Resolve platform/device/ipa for a job from parameters + env hints."""
+    """Resolve platform/device/ipa for a job from parameters + env hints.
+
+    The scheduler always sends an explicit platform; defaulting to ios is
+    only a last resort for hand-created jobs. When the target UDID is the
+    configured Apple TV, infer tvos rather than silently routing a tvOS
+    renewal through the iOS installer."""
     params = job.get("parameters") or {}
     if isinstance(params, str):
         params = json.loads(params)
-    platform_name = params.get("platform", "ios")
-    udid = params.get("device_udid") or params.get("udid") or (TVOS_UDID if platform_name == "tvos" else DEVICE_UDID)
+    udid_hint = params.get("device_udid") or params.get("udid") or ""
+    platform_name = _normalize_platform(params.get("platform"))
+    if not platform_name:
+        if TVOS_UDID and udid_hint == TVOS_UDID:
+            platform_name = "tvos"
+            log("job parameters carry no platform; target UDID is the configured "
+                "Apple TV, routing as tvos")
+        else:
+            platform_name = "ios"
+    udid = udid_hint or (TVOS_UDID if platform_name == "tvos" else DEVICE_UDID)
     ip = params.get("device_ip") or (TVOS_IP if platform_name == "tvos" else DEVICE_IP)
     port = params.get("device_port") or (TVOS_PORT if platform_name == "tvos" else "")
     return platform_name, udid, ip, port, params
 
 
-def _wrapper_for(platform_name, wrapper, ipa, udid, ip, port, job_type=""):
+def _wrapper_for(platform_name, wrapper, ipa, udid, ip, port, job_type="", params=None):
     env = dict(os.environ)
     cmd = [wrapper]
     if ipa:
         cmd.append(ipa)
     if platform_name == "tvos":
         env["DEVICE_UDID"] = udid
-        env["DEVICE_IDENTIFIER"] = os.environ.get("SIDEY_TVOS_PAIRING_ID") or udid
+        env["DEVICE_IDENTIFIER"] = (params or {}).get("device_identifier") or os.environ.get("SIDEY_TVOS_PAIRING_ID") or udid
         env["DEVICE_IP"] = ip
         env["DEVICE_PORT"] = port or TVOS_PORT
     else:
@@ -471,7 +494,26 @@ def _extract_progress(line):
     return int(m.group(1)) if m else None
 
 
-def _verified_install(captured):
+def _parseable_expiry(value):
+    """True when value is a timestamp the control plane can schedule from."""
+    if not value or not isinstance(value, str):
+        return False
+    try:
+        from datetime import datetime
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _verified_install(captured, expected_bundle=None):
+    """Return the installer's structured verification result, or None.
+
+    The single installation contract every platform must satisfy:
+    status ok, verified true, an observed bundle identifier (matching
+    expected_bundle when given), and a parseable profile expiry. A
+    wrapper exiting 0 without this result is NOT a verified install —
+    on tvOS that previously reported missing apps as successful."""
     for line in reversed(captured):
         if not line.startswith("{"):
             continue
@@ -479,15 +521,25 @@ def _verified_install(captured):
             result = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if (result.get("status") == "ok" and result.get("verified")
-                and result.get("signed_bundle_identifier") and result.get("profile_expiry_at")):
-            return result
+        if result.get("status") != "ok" or not result.get("verified"):
+            continue
+        observed = result.get("signed_bundle_identifier") or result.get("bundle_identifier")
+        if not observed or not _parseable_expiry(result.get("profile_expiry_at")):
+            continue
+        if expected_bundle and observed != expected_bundle:
+            continue
+        return result
     return None
 
 
-def _extract_expiry(captured):
-    result = _verified_install(captured)
+def _extract_expiry(captured, expected_bundle=None):
+    result = _verified_install(captured, expected_bundle)
     return result["profile_expiry_at"] if result else None
+
+
+def _expected_bundle(params):
+    return (params.get("bundle_id") or params.get("signed_bundle_identifier")
+            or params.get("bundle_identifier") or "") or None
 
 
 def _fail_refresh(cp, job_id, stage, child_id, category, details):
@@ -635,7 +687,7 @@ def _run_refresh_ios(cp, job, cache_dir):
             return
         ipa = _download_ipa(cp, cache_dir, signed_id)
         cmd, env = _wrapper_for(platform_name, IOS_INSTALL_WRAPPER,
-                                ipa, udid, ip, port, "install")
+                                ipa, udid, ip, port, "install", params)
         # The parent and install child both need live leases until completion.
         rc, captured, duration, timed_out = _run_wrapper(cp, install_id, cmd, env)
         if rc == 0 and not _verified_install(captured):
@@ -648,10 +700,17 @@ def _run_refresh_ios(cp, job, cache_dir):
                           st.get("error_category") or "install_failed",
                           st.get("error_details") or f"installer exited {rc}")
             return
-        expiry = _extract_expiry(captured)
+        verified_result = _verified_install(captured) or {}
         _complete_refresh(cp, job_id, signed_id, install_id, {
+            "status": "verified",
             "verified": True, "duration_seconds": duration,
-            "profile_expiry_at": expiry,
+            "profile_expiry_at": verified_result.get("profile_expiry_at"),
+            "bundle_identifier": verified_result.get("bundle_identifier")
+                or verified_result.get("signed_bundle_identifier", ""),
+            "signed_bundle_identifier": verified_result.get("signed_bundle_identifier")
+                or verified_result.get("bundle_identifier", ""),
+            "version": verified_result.get("version", ""),
+            "build": verified_result.get("build", verified_result.get("build_number", "")),
         })
     except Exception as exc:
         log(f"job {job_id}: refresh orchestration failed: {exc}")
@@ -681,10 +740,19 @@ def _download_ipa(cp, cache_dir, artifact_id):
 
 def _complete_refresh(cp, job_id, signed_id, install_id, result):
     """Complete a refresh parent, recording the exact derivative installed
-    so the installation record becomes authoritative for the next cycle."""
+    so the installation record becomes authoritative for the next cycle.
+
+    Refuses to complete without a verified result carrying a real
+    profile expiry: the control plane records such completions as
+    installed_unverified rather than trusting an assumed expiry, and
+    the orchestrator should not claim verification it did not observe."""
     if not isinstance(result, dict):
         result = {}
     result = dict(result)
+    if not (result.get("verified") and _parseable_expiry(result.get("profile_expiry_at"))):
+        _fail_refresh(cp, job_id, "install", install_id, "verification_failed",
+                      "install child did not report a verified bundle and profile expiry")
+        return
     result["signed_artifact_id"] = signed_id
     result["install_job_id"] = install_id
     try:
@@ -725,9 +793,9 @@ def run_intent(cp, job, cache_dir):
                       error_details="uninstall is not implemented for ios yet")
             return
         cp.update(job_id, "in_progress", progress=0)
-        cmd, env = _wrapper_for(platform_name, TVOS_UNINSTALL_WRAPPER, "", udid, ip, port)
+        cmd, env = _wrapper_for(platform_name, TVOS_UNINSTALL_WRAPPER, "", udid, ip, port, "uninstall", params)
         rc, captured, duration, timed_out = _run_wrapper(cp, job_id, cmd, env)
-        _report(cp, job_id, rc, captured, duration, timed_out)
+        _report(cp, job_id, rc, captured, duration, timed_out, require_verified=False)
         return
 
     if platform_name != "tvos" and job_type == "refresh":
@@ -764,17 +832,18 @@ def run_intent(cp, job, cache_dir):
             raise ValueError("Install and verify jobs require a signed artifact.")
         cmd, env = _wrapper_for(platform_name,
                                 IOS_INSTALL_WRAPPER if platform_name == "ios" else TVOS_INSTALL_WRAPPER,
-                                ipa or "", udid, ip, port, job_type)
+                                ipa or "", udid, ip, port, job_type, params)
         rc, captured, duration, timed_out = _run_wrapper(cp, job_id, cmd, env)
     except Exception as exc:
         log(f"job {job_id}: execution failed: {exc}")
         cp.update(job_id, "failed", error_category="install_failed",
                   error_details=str(exc))
         return
-    if rc == 0 and platform_name != "tvos" and not _verified_install(captured):
-        rc = 1
-        captured.append("Device did not report the installed bundle and version.")
-    _report(cp, job_id, rc, captured, duration, timed_out)
+    # No platform exemption: tvOS installs must satisfy the same
+    # structured verification contract as iOS before completion
+    # (_report enforces it for every platform).
+    _report(cp, job_id, rc, captured, duration, timed_out,
+            expected_bundle=_expected_bundle(params))
 
 
 def _run_livecontainer_push(cp, job, cache_dir):
@@ -901,6 +970,9 @@ def _wait_for_rsd_endpoint(timeout):
 def _restart_wireless_tunnel():
     """Restart the wireless tunnel unit (or the fallback script) so a stale
     RemotePairing session is re-established before a transfer job runs."""
+    if PAIRING_MARKER.exists():
+        log("USB pairing is active; leaving the wireless tunnel stopped")
+        return
     log("RSD endpoint unreachable; restarting wireless tunnel...")
     unit = "sidey-wireless-tunnel.service"
     try:
@@ -916,7 +988,7 @@ def _restart_wireless_tunnel():
         setsid = subprocess.Popen(
             ["setsid", "nohup", "sudo", VENV_PY, TUNNEL_SCRIPT,
              "--udid", DEVICE_UDID or "", "--address", DEVICE_IP or "",
-             "--port", "49152", "--endpoint-file", RSD_ENDPOINT_FILE],
+             "--endpoint-file", RSD_ENDPOINT_FILE],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
         log(f"wireless tunnel script launched (pid {setsid.pid})")
@@ -972,16 +1044,46 @@ def _run_wrapper(cp, job_id, cmd, env):
     return rc, captured, int(time.time() - started), timed_out["value"]
 
 
-def _report(cp, job_id, rc, captured, duration, timed_out):
+def _report(cp, job_id, rc, captured, duration, timed_out, expected_bundle=None,
+            require_verified=True):
     tail = "\n".join(captured[-25:])[-2000:]
     if timed_out:
         tail = (tail + f"\n[timed out after {JOB_TIMEOUT_SECONDS}s]").strip()[-2000:]
+    verified_result = _verified_install(captured, expected_bundle) if rc == 0 else None
+    if rc == 0 and require_verified and verified_result is None:
+        # Exit-code-only success is not a verified install on any
+        # platform: the installer must confirm the bundle is present
+        # with a real profile expiry before we report completion.
+        details = (tail + "\nDevice did not report a verified installation "
+                          "(bundle/version/profile expiry).").strip()[-2000:]
+        log(f"job {job_id}: FAILED verification (rc=0 but no verified result)")
+        cp.update(job_id, "failed", error_category="verification_failed",
+                  error_details=details)
+        return
     if rc == 0:
-        expiry = _extract_expiry(captured)
-        log(f"job {job_id}: completed in {duration}s"
-            + (f"; profile expiry {expiry}" if expiry else ""))
-        cp.update(job_id, "completed", progress=100,
-                  result={"verified": True, "duration_seconds": duration, "profile_expiry_at": expiry})
+        if verified_result is None:
+            # Uninstall (require_verified=False): the wrapper confirms
+            # removal itself and now exits non-zero when the bundle is
+            # still present, so rc==0 is sufficient here.
+            log(f"job {job_id}: completed in {duration}s")
+            cp.update(job_id, "completed", progress=100,
+                      result={"removed": True, "duration_seconds": duration})
+            return
+        expiry = verified_result["profile_expiry_at"]
+        log(f"job {job_id}: completed in {duration}s; profile expiry {expiry}")
+        result = {
+            "status": "verified",
+            "verified": True,
+            "duration_seconds": duration,
+            "profile_expiry_at": expiry,
+            "bundle_identifier": verified_result.get("bundle_identifier")
+                or verified_result.get("signed_bundle_identifier"),
+            "signed_bundle_identifier": verified_result.get("signed_bundle_identifier")
+                or verified_result.get("bundle_identifier"),
+            "version": verified_result.get("version", ""),
+            "build": verified_result.get("build", verified_result.get("build_number", "")),
+        }
+        cp.update(job_id, "completed", progress=100, result=result)
     else:
         log(f"job {job_id}: FAILED (rc={rc})")
         cp.update(job_id, "failed",
@@ -1038,8 +1140,16 @@ def verb_install(cp, args):
     if not args:
         raise SystemExit("usage: install <artifact_id> [--platform ios|tvos]")
     artifact_id = args[0]
-    job = {"id": "manual", "job_type": "install",
-           "parameters": {"artifact_id": artifact_id}}
+    params = {"artifact_id": artifact_id}
+    rest = args[1:]
+    for i, arg in enumerate(rest):
+        if arg == "--platform" and i + 1 < len(rest):
+            params["platform"] = _normalize_platform(rest[i + 1])
+        elif arg.startswith("--platform="):
+            params["platform"] = _normalize_platform(arg.split("=", 1)[1])
+        elif arg.startswith("platform="):
+            params["platform"] = _normalize_platform(arg.split("=", 1)[1])
+    job = {"id": "manual", "job_type": "install", "parameters": params}
     run_intent(cp, job, IPA_DIR)
 
 

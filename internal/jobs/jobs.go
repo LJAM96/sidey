@@ -78,11 +78,23 @@ const (
 	JobTypeInstalledApps = "installed_apps"
 )
 
-// refreshProfileValidity is the assumed validity of a freshly issued free-team
-// provisioning profile (7 days), used when a completed refresh job does not
-// report the real profile expiry (e.g. legacy agents). The refresh agent
-// normally reports the exact new expiry, which takes precedence.
-const refreshProfileValidity = 7 * 24 * time.Hour
+// Installation verification states stored on installation_records
+// (migration 000020). Only VerificationVerified may advance verified_at
+// or schedule the next refresh from a real expiry; an install that
+// reports success without confirming bundle identity and profile expiry
+// is recorded as VerificationInstalledUnverified, never silently
+// upgraded to verified from an assumed validity window.
+const (
+	VerificationVerified            = "verified"
+	VerificationInstalledUnverified = "installed_unverified"
+	VerificationUnknown             = "unknown"
+)
+
+// unverifiedRetryDelay is how long after an unverified refresh the next
+// refresh is due. The recorded expiry is left untouched (it describes
+// the previous install), so the scheduler retries on this cadence to
+// obtain a confirmed expiry instead of trusting an estimate.
+const unverifiedRetryDelay = 24 * time.Hour
 
 // ErrNotClaimed is returned when an agent updates a job it does not hold.
 var ErrNotClaimed = errors.New("job is not claimed by this agent")
@@ -695,74 +707,7 @@ func (s *Service) applyRefreshOutcome(ctx context.Context, tx pgx.Tx, job *Job, 
 		return fmt.Errorf("refresh job %s: missing deployment_id in parameters", job.ID)
 	}
 	if job.State == StateCompleted {
-		// Prefer the real expiry reported by the refresh orchestrator (the
-		// installer prints the embedded provisioning profile's expiry after
-		// a successful install). Fall back to an assumed validity window
-		// when the agent does not report one.
-		newExpiry := time.Now().Add(refreshProfileValidity)
-		var signedID, installID *uuid.UUID
-		if len(req.Result) > 0 {
-			var result struct {
-				ProfileExpiryAt  *time.Time `json:"profile_expiry_at"`
-				SignedArtifactID *uuid.UUID `json:"signed_artifact_id"`
-				InstallJobID     *uuid.UUID `json:"install_job_id"`
-			}
-			if err := json.Unmarshal(req.Result, &result); err != nil {
-				return fmt.Errorf("refresh job %s: invalid result JSON", job.ID)
-			}
-			if result.ProfileExpiryAt != nil {
-				newExpiry = *result.ProfileExpiryAt
-			}
-			signedID, installID = result.SignedArtifactID, result.InstallJobID
-		}
-		nextDue := newExpiry.Add(-s.refreshLead)
-		if _, err := tx.Exec(ctx, `
-			UPDATE deployments SET
-				next_refresh_due_at = $2,
-				last_refresh_at = now(),
-				last_refresh_result = 'ok',
-				last_refresh_error = NULL
-			WHERE id = $1`, params.DeploymentID, nextDue); err != nil {
-			return err
-		}
-		// The completed refresh names the exact signed artifact installed
-		// and the install job that installed it: this row becomes the
-		// authoritative install state the next refresh resolves through.
-		// Legacy results without the ids keep the previous record linkage
-		// untouched (only expiry advances).
-		if signedID != nil {
-			// Rollback references the previous source IPA, which can be
-			// signed again even after its previous provisioning profile expires.
-			if _, err := tx.Exec(ctx, `
-				UPDATE deployments dep
-				SET rollback_artifact_id = previous.source_artifact_id
-				FROM installation_records ir
-				JOIN signed_artifacts previous ON previous.id = ir.signed_artifact_id
-				JOIN signed_artifacts next ON next.id = $2
-				WHERE dep.id = $1 AND ir.deployment_id = dep.id
-				  AND previous.source_artifact_id <> next.source_artifact_id`,
-				params.DeploymentID, signedID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE installation_records ir SET
-					provisioning_expiry_at = $2, verified_at = now(),
-					signed_artifact_id = sa.id, install_job_id = $4,
-					installed_version = a.version, installed_build = a.build_number,
-					installed_bundle_identifier = sa.signed_bundle_identifier
-				FROM signed_artifacts sa JOIN artifacts a ON a.id = sa.source_artifact_id
-				WHERE ir.deployment_id = $1 AND sa.id = $3`,
-				params.DeploymentID, newExpiry, signedID, installID); err != nil {
-				return err
-			}
-		} else if _, err := tx.Exec(ctx, `
-			UPDATE installation_records SET
-				provisioning_expiry_at = $2,
-				verified_at = now()
-			WHERE deployment_id = $1`, params.DeploymentID, newExpiry); err != nil {
-			return err
-		}
-		return nil
+		return s.applyCompletedRefresh(ctx, tx, job, req, params.DeploymentID)
 	}
 	errorDetails := ""
 	if req.ErrorDetails != nil {
@@ -778,6 +723,151 @@ func (s *Service) applyRefreshOutcome(ctx context.Context, tx pgx.Tx, job *Job, 
 			last_refresh_error = $2
 		WHERE id = $1`, params.DeploymentID, errorDetails)
 	return err
+}
+
+// applyCompletedRefresh records a completed refresh. The job stays
+// "completed" either way (the installer exited successfully), but the
+// deployment/installation record only become verified when the result
+// confirms the installed bundle and a real profile expiry:
+//
+//   - the result expiry, when present, is authoritative;
+//   - otherwise the expiry recorded on the named signed artifact at
+//     signing time (read from its embedded profile by the signing
+//     worker) is used — a recorded fact, not an assumed window;
+//   - otherwise the install is recorded as installed_unverified:
+//     verified_at and the previous expiry are left untouched and the
+//     next refresh is retried after unverifiedRetryDelay. An explicit
+//     verified=false or a bundle-identity mismatch also lands here.
+func (s *Service) applyCompletedRefresh(ctx context.Context, tx pgx.Tx, job *Job, req UpdateRequest, deploymentID *uuid.UUID) error {
+	var result struct {
+		Verified         *bool      `json:"verified"`
+		Status           string     `json:"status"`
+		BundleIdentifier string     `json:"bundle_identifier"`
+		SignedBundleID   string     `json:"signed_bundle_identifier"`
+		ProfileExpiryAt  *time.Time `json:"profile_expiry_at"`
+		SignedArtifactID *uuid.UUID `json:"signed_artifact_id"`
+		InstallJobID     *uuid.UUID `json:"install_job_id"`
+	}
+	if len(req.Result) > 0 {
+		if err := json.Unmarshal(req.Result, &result); err != nil {
+			return fmt.Errorf("refresh job %s: invalid result JSON", job.ID)
+		}
+	}
+	signedID, installID := result.SignedArtifactID, result.InstallJobID
+	observedBundle := result.SignedBundleID
+	if observedBundle == "" {
+		observedBundle = result.BundleIdentifier
+	}
+
+	newExpiry := result.ProfileExpiryAt
+	var expectedBundle string
+	if signedID != nil {
+		var recordedExpiry *time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(signed_bundle_identifier, ''), profile_expiry_at
+			FROM signed_artifacts WHERE id = $1`, signedID).Scan(&expectedBundle, &recordedExpiry); err != nil {
+			return err
+		}
+		if newExpiry == nil {
+			newExpiry = recordedExpiry
+		}
+	}
+
+	verified := newExpiry != nil
+	if result.Verified != nil && !*result.Verified {
+		verified = false
+	}
+	if result.Status != "" && result.Status != "ok" && result.Status != "verified" {
+		verified = false
+	}
+	if verified && expectedBundle != "" && observedBundle != "" && observedBundle != expectedBundle {
+		verified = false
+	}
+
+	if !verified {
+		reason := "installed but verification incomplete: no confirmed profile expiry from the device"
+		if expectedBundle != "" && observedBundle != "" && observedBundle != expectedBundle {
+			reason = "installed app bundle mismatch: device reported " + observedBundle + ", expected " + expectedBundle
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE deployments SET
+				next_refresh_due_at = now() + $3::interval,
+				last_refresh_at = now(),
+				last_refresh_result = 'unverified',
+				last_refresh_error = $2
+			WHERE id = $1`, deploymentID, reason, unverifiedRetryDelay.String()); err != nil {
+			return err
+		}
+		if signedID != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE installation_records ir SET
+					verification_state = $2,
+					signed_artifact_id = sa.id, install_job_id = $4,
+					installed_version = a.version, installed_build = a.build_number,
+					installed_bundle_identifier = sa.signed_bundle_identifier
+				FROM signed_artifacts sa JOIN artifacts a ON a.id = sa.source_artifact_id
+				WHERE ir.deployment_id = $1 AND sa.id = $3`,
+				deploymentID, VerificationInstalledUnverified, signedID, installID); err != nil {
+				return err
+			}
+		} else if _, err := tx.Exec(ctx, `
+			UPDATE installation_records SET verification_state = $2
+			WHERE deployment_id = $1`, deploymentID, VerificationInstalledUnverified); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	nextDue := newExpiry.Add(-s.refreshLead)
+	if _, err := tx.Exec(ctx, `
+		UPDATE deployments SET
+			next_refresh_due_at = $2,
+			last_refresh_at = now(),
+			last_refresh_result = 'ok',
+			last_refresh_error = NULL
+		WHERE id = $1`, deploymentID, nextDue); err != nil {
+		return err
+	}
+	// The completed refresh names the exact signed artifact installed
+	// and the install job that installed it: this row becomes the
+	// authoritative install state the next refresh resolves through.
+	// Legacy results without the ids keep the previous record linkage
+	// untouched (only expiry advances).
+	if signedID != nil {
+		// Rollback references the previous source IPA, which can be
+		// signed again even after its previous provisioning profile expires.
+		if _, err := tx.Exec(ctx, `
+			UPDATE deployments dep
+			SET rollback_artifact_id = previous.source_artifact_id
+			FROM installation_records ir
+			JOIN signed_artifacts previous ON previous.id = ir.signed_artifact_id
+			JOIN signed_artifacts next ON next.id = $2
+			WHERE dep.id = $1 AND ir.deployment_id = dep.id
+			  AND previous.source_artifact_id <> next.source_artifact_id`,
+			deploymentID, signedID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE installation_records ir SET
+				provisioning_expiry_at = $2, verified_at = now(),
+				verification_state = $5,
+				signed_artifact_id = sa.id, install_job_id = $4,
+				installed_version = a.version, installed_build = a.build_number,
+				installed_bundle_identifier = sa.signed_bundle_identifier
+			FROM signed_artifacts sa JOIN artifacts a ON a.id = sa.source_artifact_id
+			WHERE ir.deployment_id = $1 AND sa.id = $3`,
+			deploymentID, newExpiry, signedID, installID, VerificationVerified); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec(ctx, `
+		UPDATE installation_records SET
+			provisioning_expiry_at = $2,
+			verified_at = now(),
+			verification_state = $3
+		WHERE deployment_id = $1`, deploymentID, newExpiry, VerificationVerified); err != nil {
+		return err
+	}
+	return nil
 }
 
 func validTransition(from, to string) bool {

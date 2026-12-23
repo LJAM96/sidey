@@ -1,14 +1,18 @@
 # Supported platforms
 
-Status: Phase A definition. Refresh at every release (Phase O) and after Apple OS releases.
+Status: Reliability Beta. This file distinguishes the current
+implementation from proven functionality and future plans — a plain
+"v1 target" label is not evidence. Refresh at every release and after
+Apple OS releases; a platform may only move to "supported" with
+current physical-device evidence (install + unattended renewal).
 
 ## 1. Devices
 
-| Platform | Provider | Transport | Status |
+| Platform | Current implementation | Transport | Status |
 |---|---|---|---|
-| iPhone | iOS provider (Rust, `idevice`) | USB onboarding, then wireless debugging | v1 target |
-| iPad | iOS provider (Rust, `idevice`) | USB onboarding, then wireless debugging | v1 target |
-| Apple TV | tvOS provider (Go helper behind provider trait) | Local network, mDNS/Avahi pairing | v1 target |
+| iPhone | Device service (Python) driving the Rust wireless installer (`pymobiledevice3` RSD tunnel) | USB onboarding, then wireless debugging | Beta — automated tests pass; full live renewal cycle not yet proven |
+| iPad | Same device service as iPhone | USB onboarding, then wireless debugging | Beta — same evidence as iPhone; no separate iPad-specific proof yet |
+| Apple TV | Device service (Python) + `scripts/tvos-install.sh` (plumesign + Python InstallationProxy), gated by `SIDEY_ENABLE_TVOS=1` | Dashboard PIN pairing, then RemotePairing RSD tunnel over the local network | **Experimental** — scheduled-refresh dispatch is integration-tested, but no physical-device renewal evidence yet. Do not rely on it unattended. |
 
 ## 2. Operating system coverage
 

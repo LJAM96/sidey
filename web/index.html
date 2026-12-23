@@ -151,6 +151,38 @@
     border-radius: var(--radius-md);
     padding: 20px;
   }
+  .dest-nav {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .dest-nav button {
+    background: var(--surface);
+    border: 1px solid var(--surface-border);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .dest-nav button.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .onboarding-step {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 0;
+  }
+  .onboarding-step .step-marker {
+    min-width: 130px;
+    font-weight: 600;
+  }
   .card-title {
     font-size: 14px;
     font-weight: 600;
@@ -563,17 +595,32 @@
 </header>
 
 <main>
-  <section class="card" id="setupCard" hidden>
-    <div class="card-title">First install</div>
-    <p id="setupNext" aria-live="polite"></p>
-    <button id="setupAction" class="btn btn-primary" type="button"></button>
+  <nav class="dest-nav" id="destNav" aria-label="Primary">
+    <button type="button" data-nav-dest="overview" onclick="showDestination('overview')">Overview</button>
+    <button type="button" data-nav-dest="library" onclick="showDestination('library')">Library</button>
+    <button type="button" data-nav-dest="devices" onclick="showDestination('devices')">Devices</button>
+    <button type="button" data-nav-dest="activity" onclick="showDestination('activity')">Activity</button>
+    <button type="button" data-nav-dest="settings" onclick="showDestination('settings')">Settings</button>
+  </nav>
+
+  <section class="card" id="setupCard" data-dest="overview" hidden>
+    <div class="card-title">
+      <span>Welcome to Sidey — get set up</span>
+      <button class="btn btn-sm" type="button" onclick="dismissOnboarding()">Hide setup guide</button>
+    </div>
+    <div id="onboardingSteps" aria-live="polite"></div>
+    <div id="onboardingFooter" class="text-muted" style="font-size:12px; margin-top:8px;"></div>
   </section>
-  <details class="card">
+  <div id="onboardingResume" class="card" data-dest="overview" hidden style="padding:12px 20px;">
+    <span class="text-muted" style="font-size:13px;">Setup guide hidden.</span>
+    <button class="btn btn-sm" type="button" onclick="resumeOnboarding()" style="margin-left:8px;">Resume setup</button>
+  </div>
+  <details class="card" data-dest="overview">
     <summary>Service status</summary>
     <div id="serviceStatus" class="text-muted">Waiting for worker status.</div>
   </details>
   <!-- Apple Account -->
-  <section class="card" style="border-left: 3px solid var(--accent);">
+  <section class="card" data-dest="settings" style="border-left: 3px solid var(--accent);">
     <div class="card-title">
       <span>Apple Account</span>
       <div style="display:flex; gap:8px; align-items:center;">
@@ -624,23 +671,28 @@
         <span id="deviceCountBadge" class="badge badge-neutral">0 Devices</span>
         <button class="btn btn-sm btn-primary" onclick="openAddDeviceModal()">+ Add Device</button>
         <button class="btn btn-sm" type="button" id="openUSBPairing">Pair iPhone over USB</button>
+        <button class="btn btn-sm" onclick="openTvosPairingModal()" title="Pair an Apple TV with the PIN shown on the TV">Pair Apple TV</button>
         <button class="btn btn-sm" onclick="openPairModal()" title="Show a single-use pairing code for the iOS app">Pair iOS app</button>
       </div>
     </div>
 
-    <div id="deviceAppsList" style="display:flex; flex-direction:column; gap:14px;">
+    <div id="overviewHealth" data-dest="overview" style="margin-bottom:14px;">
+      <div class="text-muted" style="font-size:13px; padding:8px 0;">Loading…</div>
+    </div>
+
+    <div id="deviceAppsList" data-dest="overview,library" style="display:flex; flex-direction:column; gap:14px;">
       <div class="text-muted" style="font-size:13px; padding:8px 0;">Loading…</div>
     </div>
 
     <div style="display:flex; flex-direction:column; gap:12px; margin-top:18px;">
-      <details>
+      <details data-dest="devices">
         <summary>📱 My Phone — LiveContainer &amp; guest apps <span id="myPhoneSub" class="text-muted" style="font-size:11px;"></span></summary>
         <div id="myPhoneBody" style="display:flex; flex-direction:column; gap:10px; padding-top:8px;">
           <div class="text-muted" style="text-align:center;">Loading…</div>
         </div>
       </details>
 
-      <details>
+      <details data-dest="devices">
         <summary>App inventory on devices (installed apps)</summary>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding-top:10px;">
           <select id="installedAppsDeviceSelect" class="select-input" style="max-width:240px;">
@@ -661,7 +713,7 @@
         </div>
       </details>
 
-      <details>
+      <details data-dest="overview,activity">
         <summary>Refresh calendar (profile expiries &amp; auto-renews)</summary>
         <div class="table-container" style="margin-top:10px;">
           <table>
@@ -678,7 +730,7 @@
         </div>
       </details>
 
-      <details>
+      <details data-dest="devices">
         <summary>Device registration &amp; pairing guide</summary>
         <div class="table-container" style="margin-top:10px;">
           <table id="devicesTable">
@@ -696,13 +748,13 @@
         <div class="guide-box" style="margin-top:12px;">
           <strong>Connecting a new device:</strong>
           <ul style="margin-left: 18px; margin-top: 6px;">
-            <li><strong>Apple TV (tvOS)</strong>: Click <strong>+ Add Device</strong> above. Apple TV requires the experimental device service configuration and a valid PIN pairing.</li>
+            <li><strong>Apple TV (tvOS)</strong>: Click <strong>Pair Apple TV</strong> above. Put the TV in pairing mode (Settings → Remotes and Devices → Remote App and Devices) and enter the PIN it shows. The Sidey host must be able to reach the TV's address; Bonjour discovery only works when they share a LAN.</li>
             <li><strong>iPhone / iPad (Wireless RSD)</strong>: Ensure device is on the Tailnet (or Wi-Fi), and pair once over USB with: <code>pymobiledevice3 lockdown remotepairing --pair</code>. The <code>sidey-wireless-tunnel</code> service connects automatically.</li>
           </ul>
         </div>
       </details>
 
-      <details>
+      <details data-dest="activity">
         <summary>Job activity (background sign / install / refresh)</summary>
         <div class="table-container" style="margin-top:10px;">
           <table>
@@ -719,7 +771,7 @@
   </section>
 
   <!-- App Store -->
-  <section class="card">
+  <section class="card" data-dest="library">
     <div class="card-title">
       <span>App Store</span>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -919,6 +971,63 @@
   </div>
 </div>
 
+<!-- Pair Apple TV Modal -->
+<div id="tvosPairingModal" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.7); align-items:center; justify-content:center; z-index:100; backdrop-filter:blur(4px);">
+  <div style="background:var(--surface); border:1px solid var(--surface-border); border-radius:var(--radius-lg); width:100%; max-width:520px; padding:24px; box-shadow:0 20px 25px -5px rgba(0,0,0,0.5);">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <div style="font-size:16px; font-weight:600;">Pair Apple TV</div>
+      <button style="background:none; border:none; color:var(--text-muted); font-size:22px; cursor:pointer;" onclick="closeTvosPairingModal()">&times;</button>
+    </div>
+    <div class="guide-box" style="margin-bottom:16px;">
+      1. On the Apple TV open <strong>Settings → Remotes and Devices → Remote App and Devices</strong>.<br>
+      2. Select <strong>Add Device</strong>; the TV shows a 6-digit PIN.<br>
+      3. Enter that PIN below. The pairing record is saved on the Sidey host.
+    </div>
+    <div id="tvosPairStatus" class="text-muted" style="font-size:13px; min-height:20px; margin-bottom:12px;"></div>
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      <div>
+        <label class="input-label">Nearby Apple TVs (Bonjour)</label>
+        <div style="display:flex; gap:8px;">
+          <select id="tvosDiscovered" class="select-input" style="flex:1;"><option value="">No discovery run yet</option></select>
+          <button type="button" class="btn btn-sm" id="tvosDiscoverBtn" onclick="discoverTvosDevices()">Scan</button>
+        </div>
+      </div>
+      <div>
+        <label class="input-label">Apple TV address</label>
+        <input type="text" id="tvosAddress" class="input-field" placeholder="192.168.1.12 or a tailnet IP">
+      </div>
+      <div style="display:flex; gap:10px;">
+        <div style="flex:1;">
+          <label class="input-label">Port</label>
+          <input type="number" id="tvosPort" class="input-field" value="49152" min="1" max="65535">
+        </div>
+        <div style="flex:2;">
+          <label class="input-label">Identifier (optional, learned automatically)</label>
+          <input type="text" id="tvosIdentifier" class="input-field mono" placeholder="from discovery, or leave blank">
+        </div>
+      </div>
+      <div>
+        <label class="input-label">6-digit PIN from the TV</label>
+        <input type="text" id="tvosPin" class="input-field mono" inputmode="numeric" maxlength="6" placeholder="123456">
+      </div>
+      <div style="display:flex; gap:10px;">
+        <div style="flex:1;">
+          <label class="input-label">Device name</label>
+          <input type="text" id="tvosName" class="input-field" placeholder="Living Room Apple TV">
+        </div>
+        <div style="flex:1;">
+          <label class="input-label">Model / tvOS version (optional)</label>
+          <input type="text" id="tvosModel" class="input-field" placeholder="Apple TV 4K">
+        </div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:6px;">
+        <button type="button" class="btn" onclick="closeTvosPairingModal()">Cancel</button>
+        <button type="button" class="btn btn-primary" id="tvosPairBtn" onclick="pairTvosDevice()">Pair Apple TV</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Add Apple Account Modal -->
 <div id="addAccountModal" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.7); align-items:center; justify-content:center; z-index:100; backdrop-filter:blur(4px);">
   <div style="background:var(--surface); border:1px solid var(--surface-border); border-radius:var(--radius-lg); width:100%; max-width:460px; padding:24px; box-shadow:0 20px 25px -5px rgba(0,0,0,0.5);">
@@ -1063,6 +1172,7 @@
     <input id="dashboardAdminKey" type="password" class="input-field" required autofocus>
     <p id="dashboardLoginError" role="alert"></p>
     <button class="btn btn-primary" type="submit">Sign in</button>
+    <button id="dashboardTailscaleLogin" class="btn" type="button" hidden>Continue with Tailscale</button>
   </form>
 </dialog>
 <script src="vendor/qrcode.min.js"></script>
@@ -1074,6 +1184,8 @@ let storeAppsList = [];
 
 const dashboardLogin = document.getElementById("dashboardLogin");
 const dashboardLoginError = document.getElementById("dashboardLoginError");
+const dashboardTailscaleLogin = document.getElementById("dashboardTailscaleLogin");
+const dashboardSignedOut = "sidey-dashboard-signed-out";
 
 async function apiFetch(url, options = {}) {
   const response = await fetch(url, options);
@@ -1086,11 +1198,30 @@ document.getElementById("dashboardSignOut").addEventListener("click", async () =
   try {
     const response = await fetch("/api/v1/dashboard/session", { method: "DELETE" });
     if (!response.ok) throw new Error("Sign-out failed");
+    sessionStorage.setItem(dashboardSignedOut, "1");
     location.reload();
   } catch {
     showToast("Could not sign out. Check your connection.");
   }
 });
+async function signInWithTailscale() {
+  const response = await fetch("/api/v1/dashboard/session", { method: "POST" });
+  if (!response.ok) throw new Error("Tailscale sign-in failed");
+  sessionStorage.removeItem(dashboardSignedOut);
+}
+
+dashboardTailscaleLogin.addEventListener("click", async () => {
+  dashboardTailscaleLogin.disabled = true;
+  try {
+    await signInWithTailscale();
+    location.reload();
+  } catch {
+    dashboardLoginError.textContent = "Tailscale sign-in failed. Check your connection or use the administrator key.";
+  } finally {
+    dashboardTailscaleLogin.disabled = false;
+  }
+});
+
 document.getElementById("dashboardLoginForm").addEventListener("submit", async event => {
   event.preventDefault();
   if (location.protocol !== "https:") {
@@ -1115,6 +1246,7 @@ document.getElementById("dashboardLoginForm").addEventListener("submit", async e
       return;
     }
     key.value = "";
+    sessionStorage.removeItem(dashboardSignedOut);
     dashboardLoginError.textContent = "";
     dashboardLogin.close();
     location.reload();
@@ -1273,13 +1405,86 @@ async function ensureMyPhoneInventory() {
   } catch (e) {}
 }
 
+// Single health model shared by the My Phone summary and the Device
+// Apps list, so both views cannot disagree about the same deployment.
+// Precedence: attention/failed/expired (error) > installed-but-unverified
+// or expiring soon (warn) > verified+healthy (ok) > unknown.
+function deploymentHealth(row) {
+  if (!row) return { level: "unknown", label: "unknown", badgeClass: "badge-neutral" };
+  const unverified = row.verification_state === "installed_unverified"
+    || row.last_refresh_result === "unverified";
+  const expired = row.profile_expiry_at && new Date(row.profile_expiry_at) < new Date();
+  if (row.last_refresh_result === "attention" || row.refresh_job_state === "dead") {
+    return { level: "error", label: "needs attention", badgeClass: "badge-error" };
+  }
+  if (expired) return { level: "error", label: "expired", badgeClass: "badge-error" };
+  if (row.last_refresh_result === "failed") {
+    return { level: "error", label: "refresh failed", badgeClass: "badge-error" };
+  }
+  if (unverified) return { level: "warn", label: "installed · unverified", badgeClass: "badge-warning" };
+  if (!row.profile_expiry_at) return { level: "unknown", label: "unknown", badgeClass: "badge-neutral" };
+  const days = Math.ceil((new Date(row.profile_expiry_at) - Date.now()) / 86400000);
+  if (days <= 2) return { level: "warn", label: `${days} day${days === 1 ? "" : "s"} left`, badgeClass: "badge-warning" };
+  return { level: "ok", label: "healthy", badgeClass: "badge-success" };
+}
+
+// Overview header: answers "are my apps working, will they keep
+// working, do I need to do anything?" from the same deploymentHealth
+// model as the per-device views below — one model, three views.
+function renderOverviewHealth(refRows) {
+  const el = document.getElementById("overviewHealth");
+  if (!el) return;
+  const rows = refRows || [];
+  if (!rows.length) {
+    el.innerHTML = `<div style="font-size:16px; font-weight:600;">No apps installed yet</div>
+      <div class="text-muted" style="font-size:12px;">Install an app and Sidey will keep it signed and renewed here.</div>`;
+    return;
+  }
+  const healths = rows.map(deploymentHealth);
+  const errors = healths.filter(h => h.level === "error").length;
+  const warns = healths.filter(h => h.level === "warn").length;
+  const devices = new Set(rows.map(r => r.udid).filter(Boolean)).size;
+  const now = Date.now();
+  const upcoming = rows
+    .map(r => r.next_refresh_due_at ? new Date(r.next_refresh_due_at).getTime() : NaN)
+    .filter(t => !isNaN(t) && t > now)
+    .sort((a, b) => a - b);
+  const nextRefresh = upcoming.length ? fmtDate(new Date(upcoming[0]).toISOString()) : null;
+  let headline, badgeClass;
+  if (errors) {
+    headline = `${errors} app${errors === 1 ? "" : "s"} need${errors === 1 ? "s" : ""} your attention`;
+    badgeClass = "badge badge-error";
+  } else if (warns) {
+    headline = "Apps installed — confirmation incomplete for some";
+    badgeClass = "badge badge-warning";
+  } else {
+    headline = "All your apps are healthy";
+    badgeClass = "badge badge-success";
+  }
+  const parts = [
+    `${rows.length} application${rows.length === 1 ? "" : "s"} across ${devices} device${devices === 1 ? "" : "s"}`,
+  ];
+  if (nextRefresh) parts.push(`next automatic refresh ${nextRefresh}`);
+  if (warns) parts.push(`${warns} unverified or expiring soon`);
+  if (errors) parts.push(`${errors} need attention`);
+  el.innerHTML = `<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <span style="font-size:16px; font-weight:600;">${headline}</span>
+      <span class="${badgeClass}">${errors ? "● action needed" : warns ? "● check unverified apps" : "● healthy"}</span>
+    </div>
+    <div class="text-muted" style="font-size:12px; margin-top:4px;">${parts.join(" · ")}</div>`;
+}
+
 function renderMyPhone(refRows, devRows) {
   const body = document.getElementById("myPhoneBody");
   const sub = document.getElementById("myPhoneSub");
   if (!body) return;
 
   const ios = (devRows || []).find(d => d.platform === "ios");
-  const row = (refRows || []).find(r => r.udid && ios && ios.udid === r.udid);
+  // All deployments on this device, not just the first matching refresh
+  // row: with several apps installed, a first-row summary can report
+  // "healthy" while another app is expired or unverified.
+  const rows = (refRows || []).filter(r => r.udid && ios && ios.udid === r.udid);
+  const row = rows[0] || null;
   const name = (row && row.device_name) || (ios && ios.device_name) || "iPhone";
 
   if (!ios) {
@@ -1295,7 +1500,25 @@ function renderMyPhone(refRows, devRows) {
   sub.innerHTML = `${name} · ${onlineBadge}`;
 
   const lines = [];
-  if (row) {
+  if (rows.length) {
+    const healths = rows.map(deploymentHealth);
+    const bad = healths.filter(h => h.level === "error").length;
+    const warn = healths.filter(h => h.level === "warn").length;
+    const summary = bad ? `${bad} of ${rows.length} app${rows.length === 1 ? "" : "s"} need attention`
+      : warn ? `${warn} of ${rows.length} app${rows.length === 1 ? "" : "s"} unverified or expiring soon`
+      : `All ${rows.length} app${rows.length === 1 ? "" : "s"} healthy`;
+    lines.push(`<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px;">
+      <span style="min-width:130px; font-weight:600;">Apps (${rows.length})</span>
+      <span class="badge ${bad ? "badge-error" : warn ? "badge-warning" : "badge-success"}">${summary}</span>
+    </div>`);
+    rows.forEach(row => {
+    const health = deploymentHealth(row);
+    const appLabel = (row.app_name || row.bundle_identifier || "App").replace(/\.ipa$/i, "");
+    lines.push(`<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:8px;">
+      <span style="min-width:130px; font-weight:600;">${escapeHtml(appLabel)}</span>
+      <span class="badge ${health.badgeClass}">${health.label}</span>
+      <span class="text-muted" style="font-size:12px;">${escapeHtml(row.bundle_identifier || "")}</span>
+    </div>`);
     const expiredAt = new Date(row.profile_expiry_at) < new Date();
     const daysLeft = Math.ceil((new Date(row.profile_expiry_at) - new Date()) / 86400000);
     const signBadge = daysLeft <= 0
@@ -1335,6 +1558,9 @@ function renderMyPhone(refRows, devRows) {
     } else if (needsAttention) {
       refreshBadge = `<span class="badge badge-error">● needs attention</span>`;
       refreshNote = `<span class="text-muted" style="font-size:12px; color:var(--error);">${row.last_refresh_error || "re-associate the deployment"}</span>`;
+    } else if (health.level === "warn" && health.label.startsWith("installed")) {
+      refreshBadge = `<span class="badge badge-warning">● installed · unverified</span>`;
+      refreshNote = `<span class="text-muted" style="font-size:12px;">confirmation incomplete — ${row.last_refresh_error || "no confirmed profile expiry"}; retry due ${fmtDate(row.next_refresh_due_at)}</span>`;
     } else if (working) {
       refreshBadge = `<span class="badge badge-success">● auto-refresh on</span>`;
       refreshNote = `<span class="text-muted" style="font-size:12px;">next refresh due ${fmtDate(row.next_refresh_due_at)}</span>`;
@@ -1350,6 +1576,7 @@ function renderMyPhone(refRows, devRows) {
       ${accountNote}
       <button class="btn btn-sm" onclick="refreshSigning('${row.deployment_id || ''}')">↻ Refresh now</button>
     </div>`);
+    });
   } else {
     lines.push(`<div class="text-muted" style="font-size:13px;">No deployment/profile yet — sideload an app first and the 7-day signing calendar will appear here.</div>`);
   }
@@ -2328,6 +2555,96 @@ document.getElementById("addDeviceForm").onsubmit = async (e) => {
   }
 };
 
+// -------------------------------------------------------------
+// Apple TV (tvOS) PIN pairing
+// -------------------------------------------------------------
+let tvosDiscovery = [];
+
+function openTvosPairingModal() {
+  const modal = document.getElementById("tvosPairingModal");
+  modal.style.display = "flex";
+  document.getElementById("tvosPairStatus").textContent = "";
+  document.getElementById("tvosPin").value = "";
+  document.getElementById("tvosDiscovered").innerHTML = '<option value="">No discovery run yet</option>';
+  tvosDiscovery = [];
+}
+
+function closeTvosPairingModal() {
+  document.getElementById("tvosPairingModal").style.display = "none";
+}
+
+async function discoverTvosDevices() {
+  const btn = document.getElementById("tvosDiscoverBtn");
+  const status = document.getElementById("tvosPairStatus");
+  btn.disabled = true;
+  status.textContent = "Looking for Apple TVs…";
+  try {
+    const res = await apiFetch("/api/v1/admin/tvos/pairing/devices");
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    tvosDiscovery = body.devices || [];
+    const select = document.getElementById("tvosDiscovered");
+    select.innerHTML = '<option value="">Choose a discovered Apple TV</option>';
+    tvosDiscovery.forEach((dev, i) => {
+      const option = document.createElement("option");
+      option.value = String(i);
+      option.textContent = `${dev.name || "Apple TV"} (${dev.addresses?.[0] || "no address"}:${dev.port})`;
+      select.appendChild(option);
+    });
+    status.textContent = tvosDiscovery.length
+      ? `Found ${tvosDiscovery.length} Apple TV(s). Choose one or enter the address manually.`
+      : "No Apple TVs found. Enter the address and port manually.";
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("tvosDiscovered").addEventListener("change", (event) => {
+  const dev = tvosDiscovery[Number(event.target.value)];
+  if (!dev) return;
+  document.getElementById("tvosAddress").value = dev.addresses?.[0] || "";
+  document.getElementById("tvosPort").value = dev.port || 49152;
+  document.getElementById("tvosIdentifier").value = dev.identifier || "";
+  if (!document.getElementById("tvosName").value) document.getElementById("tvosName").value = dev.name || "";
+});
+
+async function pairTvosDevice() {
+  const btn = document.getElementById("tvosPairBtn");
+  const status = document.getElementById("tvosPairStatus");
+  const address = document.getElementById("tvosAddress").value.trim();
+  const port = Number(document.getElementById("tvosPort").value) || 49152;
+  const pin = document.getElementById("tvosPin").value.trim();
+  if (!address) { status.textContent = "Enter the Apple TV address."; return; }
+  if (!/^\d{6}$/.test(pin)) { status.textContent = "Enter the 6-digit PIN shown on the TV."; return; }
+  btn.disabled = true;
+  status.textContent = "Pairing with the Apple TV…";
+  try {
+    const res = await apiFetch("/api/v1/admin/tvos/pairing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        address: address,
+        port: port,
+        pin: pin,
+        identifier: document.getElementById("tvosIdentifier").value.trim(),
+        name: document.getElementById("tvosName").value.trim(),
+        model: document.getElementById("tvosModel").value.trim()
+      })
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    status.textContent = `Paired ${body.identifier || body.device_name}. The device is ready for installs.`;
+    closeTvosPairingModal();
+    fetchDashboard();
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function deleteDevice(devId, devName) {
   if (!confirm(`Are you sure you want to remove device "${devName}"?`)) return;
   try {
@@ -2526,8 +2843,9 @@ function renderDeviceApps(refRows, devRows) {
       ${apps.map(a => {
         const suggestedRepo = a.github_repository ? "" : a.catalog_github_repository;
         const appLabel = escapeHtml((a.app_name || a.bundle_identifier || "App").replace(/\.ipa$/i, ""));
-        const refreshState = a.last_refresh_result === "ok" || a.last_refresh_result === "completed" ? "ok" : (a.last_refresh_result || "—");
-        const okBadge = refreshState === "ok" ? "badge-success" : refreshState === "failed" ? "badge-error" : "badge-neutral";
+        const health = deploymentHealth(a);
+        const refreshState = health.level === "ok" ? "ok" : health.label;
+        const okBadge = health.badgeClass;
         const reSignBtn = a.deployment_id
           ? `<button class="btn btn-sm btn-primary" onclick="refreshSigning('${a.deployment_id}')">Re-sign</button>`
           : "";
@@ -2673,47 +2991,167 @@ function deviceReachable(device) {
   return Number.isFinite(seen) && Date.now() - seen < 3 * 60 * 1000;
 }
 
-function renderFirstInstall(refreshRows) {
-  const card = document.getElementById("setupCard");
-  const installed = refreshRows.some(row => row.profile_expiry_at);
-  card.hidden = installed;
-  if (installed) return;
-  const button = document.getElementById("setupAction");
-  const next = document.getElementById("setupNext");
-  button.hidden = false;
-  if (!liveDevices.some(deviceReachable)) {
-    next.textContent = "Pair your unlocked iPhone over USB, then start its wireless tunnel.";
-    button.textContent = "Pair iPhone over USB";
-    button.onclick = () => document.getElementById("openUSBPairing").click();
-  } else if (liveAccounts.length === 0) {
-    next.textContent = "Connect the Apple Account that will sign apps for this device.";
-    button.textContent = "Connect Apple Account";
-    button.onclick = openAddAccountModal;
-  } else {
-    next.textContent = "Choose an IPA you have permission to install. Sidey will sign it, transfer it, and verify it on the device.";
-    button.textContent = "Choose IPA";
-    button.onclick = () => {
+// Five primary destinations (review §6): Overview, Library, Devices,
+// Activity, Settings. Blocks are tagged with data-dest (comma-separated
+// for shared blocks); wrapper cards hide when no tagged descendant is
+// visible in the current destination.
+const DESTINATIONS = ["overview", "library", "devices", "activity", "settings"];
+
+function showDestination(dest) {
+  if (!DESTINATIONS.includes(dest)) dest = "overview";
+  try { localStorage.setItem("sidey.dest", dest); } catch (e) {}
+  document.querySelectorAll("[data-nav-dest]").forEach(b => {
+    b.classList.toggle("active", b.dataset.navDest === dest);
+  });
+  document.querySelectorAll("[data-dest]").forEach(el => {
+    const dests = el.dataset.dest.split(",").map(s => s.trim());
+    el.style.display = dests.includes(dest) ? "" : "none";
+  });
+  document.querySelectorAll("main .card").forEach(el => {
+    if (el.hasAttribute("data-dest")) return;
+    const tagged = el.querySelectorAll("[data-dest]");
+    if (!tagged.length) return;
+    const anyVisible = [...tagged].some(i => i.style.display !== "none");
+    el.style.display = anyVisible ? "" : "none";
+  });
+  window.__dest = dest;
+}
+
+// Guided onboarding (review §6): pure step model so the checklist can be
+// unit-tested without a DOM. Each step is re-derived from live state on
+// every poll, so the guide resumes automatically wherever setup stopped.
+function onboardingSteps(state) {
+  const devices = state.devices || [];
+  const refRows = state.refRows || [];
+  const reachable = d => {
+    const seen = Date.parse(d.last_connected_at);
+    return Number.isFinite(seen) && Date.now() - seen < 3 * 60 * 1000;
+  };
+  return [
+    { key: "server", title: "Check server configuration", done: !!state.serverLive,
+      actionLabel: "View service status", dest: "overview" },
+    { key: "account", title: "Connect Apple account", done: (state.accountCount || 0) > 0,
+      actionLabel: "Connect Apple Account", dest: "settings" },
+    { key: "pair", title: "Pair your first device", done: devices.some(d => d.pairing_status === "paired"),
+      actionLabel: "Pair iPhone over USB", dest: "devices" },
+    { key: "wireless", title: "Verify wireless connectivity", done: devices.some(reachable),
+      actionLabel: "Recheck devices", dest: "devices" },
+    { key: "install", title: "Install your first application", done: refRows.length > 0,
+      actionLabel: "Choose IPA", dest: "library" },
+    { key: "renew", title: "Confirm automatic renewal", done: refRows.some(r => r.next_refresh_due_at),
+      actionLabel: "View renewal schedule", dest: "overview" },
+  ];
+}
+
+function onboardingAction(key) {
+  switch (key) {
+    case "server": {
+      showDestination("overview");
+      const status = document.getElementById("serviceStatus");
+      const details = status && status.closest("details");
+      if (details) details.open = true;
+      break;
+    }
+    case "account":
+      showDestination("settings");
+      openAddAccountModal();
+      break;
+    case "pair":
+      showDestination("devices");
+      document.getElementById("openUSBPairing").click();
+      break;
+    case "wireless":
+      showDestination("devices");
+      fetchDashboard();
+      break;
+    case "install":
+      showDestination("library");
       document.getElementById("sideloadPanel").style.display = "block";
       document.getElementById("ipaFileInput").click();
-    };
+      break;
+    default:
+      showDestination("overview");
   }
 }
 
-async function renderServiceStatus(jobRows) {
-  const response = await apiFetch("/api/v1/dashboard/agents");
+function dismissOnboarding() {
+  try { localStorage.setItem("sidey.onboarding.dismissed", "1"); } catch (e) {}
+  renderOnboarding(window.__myRefreshAll || []);
+}
+
+function resumeOnboarding() {
+  try { localStorage.removeItem("sidey.onboarding.dismissed"); } catch (e) {}
+  renderOnboarding(window.__myRefreshAll || []);
+}
+
+function renderOnboarding(refRows) {
+  const card = document.getElementById("setupCard");
+  const resume = document.getElementById("onboardingResume");
+  if (!card) return;
+  const steps = onboardingSteps({
+    serverLive: window.__serverLive !== false,
+    accountCount: liveAccounts.length,
+    devices: liveDevices,
+    refRows: refRows || [],
+  });
+  const allDone = steps.every(s => s.done);
+  let dismissed = false;
+  try { dismissed = localStorage.getItem("sidey.onboarding.dismissed") === "1"; } catch (e) {}
+  card.hidden = dismissed;
+  if (resume) resume.hidden = !dismissed || allDone;
+  if (dismissed) return;
+  const list = document.getElementById("onboardingSteps");
+  list.innerHTML = steps.map(s => `
+    <div class="onboarding-step">
+      <span class="step-marker">${s.done ? "✓" : "○"} ${escapeHtml(s.title)}</span>
+      <span class="badge ${s.done ? "badge-success" : "badge-neutral"}">${s.done ? "done" : "todo"}</span>
+      ${s.done ? "" : `<button class="btn btn-sm ${s.key === (steps.find(x => !x.done) || {}).key ? "btn-primary" : ""}" type="button" onclick="onboardingAction('${s.key}')">${escapeHtml(s.actionLabel)}</button>`}
+    </div>`).join("");
+  const next = steps.find(s => !s.done);
+  document.getElementById("onboardingFooter").textContent = allDone
+    ? "You're all set ✓ — Sidey will keep your apps signed, renewed and verified."
+    : `Next: ${next.title} — this guide re-checks automatically as you go.`;
+}
+
+function opsAgeLabel(seconds) {
+  if (seconds == null) return "never";
+  if (seconds < 120) return "just now";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago";
+  return Math.floor(seconds / 86400) + "d ago";
+}
+
+// Server-side operational visibility: worker heartbeats, queue age,
+// last successful renewal, backup freshness and auth attention in one
+// snapshot (see internal/api/service_status.go).
+async function renderServiceStatus() {
+  const el = document.getElementById("serviceStatus");
+  if (!el) return;
+  const response = await apiFetch("/api/v1/dashboard/service-status");
   if (!response.ok) return;
-  const agents = (await response.json()).rows || [];
-  const signing = agents.find(agent => agent.role === "signing-worker");
-  const device = agents.find(agent => agent.role === "device-service");
-  const recent = agent => agent && Date.now() - Date.parse(agent.last_heartbeat_at) < 3 * 60 * 1000;
-  const pending = jobRows.filter(job => job.state === "pending");
+  const s = await response.json();
+  const worker = (label, w) => `${label}: ${w.present ? (w.online ? "Online (" + opsAgeLabel(w.heartbeat_age_seconds) + ")" : "Offline") : "not enrolled"}`;
+  const q = s.queue || {};
   const parts = [
-    "Signing worker: " + (recent(signing) ? "Online" : "Offline"),
-    "Device service: " + (recent(device) ? "Online" : "Offline"),
-    pending.length + " queued" + (pending.length ? " · oldest " + fmtDate(pending.at(-1).created_at) : ""),
+    worker("Signing worker", s.workers.signing_worker || {}),
+    worker("Device service", s.workers.device_service || {}),
+    `${q.pending || 0} queued`
+      + (q.oldest_pending_age_seconds != null ? ` · oldest ${opsAgeLabel(q.oldest_pending_age_seconds)}` : "")
+      + (q.dead_requires_attention ? ` · ${q.dead_requires_attention} dead need attention` : ""),
+    `Last renewal ${s.renewals && s.renewals.last_successful_renewal_at ? fmtDate(s.renewals.last_successful_renewal_at) : "never"}`,
+    s.backup && s.backup.configured
+      ? `Backup ${s.backup.last_backup_at ? opsAgeLabel(s.backup.age_seconds) : "none found"}${s.backup.stale ? " (stale)" : ""}`
+      : "Backup freshness not configured",
+    `Auth: ${(s.auth && s.auth.authenticated) || 0}/${(s.auth && s.auth.accounts) || 0} authenticated`
+      + (s.auth && s.auth.needs_attention ? ` · ${s.auth.needs_attention} need attention` : ""),
   ];
-  if (signing?.capabilities?.apple_pause_reason) parts.push(signing.capabilities.apple_pause_reason);
-  document.getElementById("serviceStatus").textContent = parts.join(" · ");
+  const statusBadge = s.status === "attention"
+    ? `<span class="badge badge-error">● attention</span>`
+    : s.status === "degraded" ? `<span class="badge badge-warning">● degraded</span>`
+    : `<span class="badge badge-success">● healthy</span>`;
+  const reasons = (s.reasons || []).join("; ");
+  el.innerHTML = `<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px;">${statusBadge}<span class="text-muted" style="font-size:12px;">${escapeHtml(reasons)}</span></div>`
+    + `<div>${escapeHtml(parts.join(" · "))}</div>`;
 }
 
 async function fetchDashboard() {
@@ -2724,10 +3162,12 @@ async function fetchDashboard() {
     // 1. Devices
     const devRes = await apiFetch("/api/v1/dashboard/devices");
     if (!devRes.ok) {
+      window.__serverLive = false;
       connBadge.className = "badge badge-error";
       connText.textContent = "Error";
       return;
     }
+    window.__serverLive = true;
     document.getElementById("dashboardSignOut").hidden = false;
     connBadge.className = "live-badge";
     connText.textContent = "Live " + new Date().toLocaleTimeString();
@@ -2853,7 +3293,7 @@ async function fetchDashboard() {
       const jobsData = await jobsRes.json();
       const jobsRows = jobsData.rows || [];
       scan2FA().catch(() => {});
-      renderServiceStatus(jobsRows).catch(() => {});
+      renderServiceStatus().catch(() => {});
 
       const jobsList = document.getElementById("jobsList");
       if (jobsRows.length === 0) {
@@ -2877,7 +3317,7 @@ async function fetchDashboard() {
     if (refRes.ok) {
       const refData = await refRes.json();
       const refRows = refData.rows || [];
-      renderFirstInstall(refRows);
+      renderOnboarding(refRows);
       const refreshList = document.getElementById("refreshList");
       if (refRows.length === 0) {
         refreshList.innerHTML = `<tr><td colspan="7" class="text-muted" style="text-align:center;">No active deployments</td></tr>`;
@@ -2888,7 +3328,7 @@ async function fetchDashboard() {
             <td>${daysLeftBadge(r.profile_expiry_at)}</td>
             <td>${fmtDate(r.profile_expiry_at)}</td>
             <td>${fmtDate(r.next_refresh_due_at)}</td>
-            <td><span class="badge ${r.last_refresh_result === 'completed' ? 'badge-success' : r.last_refresh_result === 'failed' ? 'badge-error' : 'badge-neutral'}">${escapeHtml(r.last_refresh_result || '—')}</span></td>
+            <td><span class="badge ${deploymentHealth(r).badgeClass}">${escapeHtml(deploymentHealth(r).label)}</span></td>
             <td>${fmtDate(r.last_refresh_at)}</td>
             <td><span class="badge badge-neutral">${escapeHtml(r.refresh_job_state || 'idle')}</span></td>
           </tr>
@@ -2931,6 +3371,8 @@ async function fetchDashboard() {
     console.error("Dashboard poll error:", e);
   }
   ensureMyPhoneInventory();
+  renderOnboarding(window.__myRefreshAll || []);
+  renderOverviewHealth(window.__myRefreshAll || []);
   renderMyPhone(window.__myPhoneRefresh || [], liveDevices || []);
   renderDeviceApps(window.__myRefreshAll || [], liveDevices || []);
 }
@@ -2955,9 +3397,27 @@ function installInLiveContainer(artId) {
   window.location.href = `livecontainer://install?url=${url}`;
 }
 
-fetchDashboard();
-fetchStoreApps();
-setInterval(fetchDashboard, 4000);
+async function startDashboard() {
+  if (location.protocol === "https:") {
+    try {
+      const response = await fetch("/api/v1/config");
+      const config = await response.json();
+      dashboardTailscaleLogin.hidden = config.tailscale_sign_in !== true;
+      if (config.tailscale_sign_in && !config.signed_in && !sessionStorage.getItem(dashboardSignedOut)) {
+        await signInWithTailscale();
+      }
+    } catch {
+      // The password form is still available if Tailscale sign-in fails.
+    }
+  }
+  let initialDest = "overview";
+  try { initialDest = localStorage.getItem("sidey.dest") || "overview"; } catch (e) {}
+  showDestination(initialDest);
+  fetchDashboard();
+  fetchStoreApps();
+  setInterval(fetchDashboard, 4000);
+}
+void startDashboard();
 </script>
 </body>
 </html>

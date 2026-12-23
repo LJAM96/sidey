@@ -26,8 +26,8 @@ Oracle VPS (default)
 ├── Notification service
 ├── Backup service
 ├── Device service
-│   ├── iOS and iPadOS provider (Rust, idevice)
-│   ├── tvOS provider (Go helper behind provider trait, D1)
+│   ├── iOS/iPadOS: Rust wireless installer over a pymobiledevice3 RSD tunnel (Python device service)
+│   ├── tvOS (experimental): shell/Python installer over a RemotePairing tunnel
 │   ├── Pairing record vault
 │   ├── usbmuxd integration
 │   └── Avahi and mDNS integration
@@ -42,6 +42,19 @@ Oracle VPS (default)
 ```
 
 The control plane and device service run on the same host and exchange work over localhost (Unix socket, ADR-0008). The signing worker also runs on this host but only talks to the control plane over its internal API; it has no device mounts and no pairing records.
+
+> **Current implementation vs target:** device orchestration today is the
+> Python device service (`scripts/sidey-device.py`) driving shell/Rust
+> wrappers — boundaries are: Go = control plane, scheduling and durable
+> workflow; Rust = native signing and the iOS wireless installer; Python =
+> device integration (tunnels, InstallationProxy); shell = packaging and
+> install wrappers; Swift = the iOS companion; the dashboard is a
+> single-page app embedded in the Go binary. Earlier "Go tvOS helper /
+> Rust provider trait" sketches (D1) were superseded by this split.
+> Every installer must return the structured verification contract
+> (`status`, `verified`, bundle id, version, build, `profile_expiry_at`);
+> the control plane only advances renewal state for verified results and
+> records unverified installs explicitly instead of assuming expiries.
 
 Initial USB pairing is bootstrapped once through a VirtualHere (or usbip) session, then the pairing record lands in the device service vault directly. Day to day device communication runs over Tailscale: the phone carries the Tailscale app (or the home network has a Tailscale subnet router), so no local host is required after provisioning.
 

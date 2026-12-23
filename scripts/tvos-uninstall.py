@@ -39,12 +39,21 @@ async def main():
     await proxy.uninstall(args.bundle_identifier, handler=prog)
     print("UNINSTALL COMPLETE", flush=True)
 
-    # Verify the bundle is gone from the device.
+    # Verify the bundle is gone from the device. Still-present is a
+    # failure (non-zero exit): reporting success while the app remains
+    # installed would be the uninstall mirror of the tvos-install bug.
+    import json
+
     apps = await proxy.get_apps(bundle_identifiers=[args.bundle_identifier])
     if args.bundle_identifier in apps:
+        print(json.dumps({"status": "still_present", "removed": False,
+                          "bundle_identifier": args.bundle_identifier}), flush=True)
         print(f"STILL PRESENT {args.bundle_identifier}", flush=True)
-    else:
-        print(f"GONE {args.bundle_identifier}", flush=True)
+        return 1
+    print(json.dumps({"status": "ok", "removed": True,
+                      "bundle_identifier": args.bundle_identifier}), flush=True)
+    print(f"GONE {args.bundle_identifier}", flush=True)
+    return 0
 
 
 if __name__ == "__main__":

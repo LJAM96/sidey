@@ -57,7 +57,7 @@ jobs:
           done
 
   python:
-    name: Python (scripts compile)
+    name: Python (compile + behavioural tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +66,10 @@ jobs:
           set -e
           for f in scripts/*.py; do python3 -m py_compile "$f"; done
           rm -rf scripts/__pycache__
+      - name: Behavioural tests (device-service verification contract)
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          rm -rf scripts/__pycache__ scripts/tests/__pycache__
 
   shell:
     name: Shell (shellcheck)
@@ -129,6 +133,34 @@ jobs:
           name: sidey-device-${{ matrix.runner }}
           path: dist/sidey-device-*
           if-no-files-found: error
+
+  web:
+    name: Web dashboard (Svelte check, test, build parity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web-src/package-lock.json
+      - name: Install
+        working-directory: web-src
+        run: npm ci
+      - name: Typecheck (svelte-check + tsc)
+        working-directory: web-src
+        run: npm run check
+      - name: Unit tests
+        working-directory: web-src
+        run: npm test
+      - name: Build and verify committed embed assets are current
+        run: |
+          npm --prefix web-src run build
+          if [ -n "$(git status --porcelain -- web/v2)" ]; then
+            echo "web/v2 is stale relative to web-src; rebuild and commit:" >&2
+            git status --porcelain -- web/v2 >&2
+            exit 1
+          fi
 
   ios:
     name: iOS companion tests

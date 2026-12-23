@@ -133,6 +133,21 @@ sudo systemctl restart usbmuxd
 
 6. If pairing still fails: on the phone, Settings → General → Transfer or Reset iPhone → Reset → Reset Network Settings (this forgets host trust), then repeat 1-4.
 
+### 3.1 Wireless tunnel and USB pairing
+
+The WebUSB pairing helper stops `sidey-wireless-tunnel.service` for the duration of a USB pairing session and starts it again when the session ends. Do not start the tunnel manually while the phone is plugged in for pairing: a second lockdown session under the same HostID makes the phone answer `SessionActiveError`. If that error still appears, unplug and reconnect the phone, close Finder/iTunes/Xcode and other pairing tabs, wait a minute, and retry.
+
+### 3.2 RemotePairing port after a reboot
+
+iOS chooses a new RemotePairing port at boot. The wireless tunnel tries the last working port first, then Bonjour, then a bounded scan of the private TCP range against the configured device address. The successful port is cached in `/var/lib/sidey/pairing-port`, and a scan is rate-limited to once every ten minutes. Check the tunnel log after a reboot:
+
+```sh
+sudo journalctl -u sidey-wireless-tunnel.service -n 50 --no-pager
+sudo cat /run/sidey/rsd-endpoint
+```
+
+If the cached port is wrong but the phone is offline, the tunnel waits for the next retry. To force a fresh discovery once the phone is back, remove `/var/lib/sidey/pairing-port` and `/var/lib/sidey/pairing-port-scan`, then restart `sidey-wireless-tunnel.service`. The optional `SIDEY_PAIRING_PORT` in `/etc/sidey/device.env` is only a hint.
+
 ## 4. Wireless debugging
 
 1. Pair over USB first (section 3).
@@ -143,8 +158,8 @@ sudo systemctl restart usbmuxd
 
 ## 5. Apple TV
 
-1. Pairing for tvOS uses the local network discovery path (mDNS/Avahi) provided by the atvloadly derived helper (D1) — follow the atvloadly documented flow for the TV's pairing code entry.
-2. The device service must run Avahi and be on the same LAN as the Apple TV for initial pairing; the discovery privileges stay in the device service container, never on the control plane. Once the pair record exists, the service reaches the TV over the tailnet (RSD tunnel).
+1. Use **Pair Apple TV** in the dashboard. It drives `sidey-tvos-pairing.service` on the host and the six-digit PIN shown on the TV. The atvloadly derived helper remains available for operator recovery, but its separate web UI is not part of the dashboard.
+2. Bonjour discovery only works when the Sidey host shares a LAN with the Apple TV. When the host is on a tailnet, enter the TV's reachable address and RemotePairing port manually; the pair record is still created on the Sidey host and reused by the RSD tunnel.
 
 ## 6. Replacing a lost device service
 

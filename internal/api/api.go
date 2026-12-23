@@ -98,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/admin/livecontainer/installed-apps", s.adminOrToken("control", s.handleInstalledApps))
 	mux.Handle("POST /api/v1/admin/devices", s.admin(s.handleAdminCreateDevice))
 	mux.Handle("DELETE /api/v1/admin/devices/{id}", s.admin(s.handleAdminDeleteDevice))
+	mux.Handle("GET /api/v1/admin/tvos/pairing/devices", s.admin(s.handleTvosPairingDiscover))
+	mux.Handle("POST /api/v1/admin/tvos/pairing", s.admin(s.handleTvosPairing))
 
 	mux.Handle("GET /api/v1/admin/store/sources", s.adminOrToken("read", s.handleListStoreSources))
 	mux.Handle("POST /api/v1/admin/store/sources", s.admin(s.handleAddStoreSource))
@@ -138,6 +140,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/v1/admin/deployments/{id}/auto-update", s.admin(s.handleSetDeploymentAutoUpdate))
 	mux.Handle("PUT /api/v1/admin/deployments/{id}/github-source", s.admin(s.handleSetGitHubUpdateSource))
 	mux.Handle("DELETE /api/v1/admin/deployments/{id}/github-source", s.admin(s.handleSetGitHubUpdateSource))
+	mux.Handle("GET /api/v1/dashboard/service-status", s.adminOrToken("read", s.handleServiceStatus))
 	mux.Handle("GET /api/v1/dashboard/refresh", s.adminOrToken("read", s.handleListRefresh))
 	mux.Handle("GET /api/v1/dashboard/updates", s.adminOrToken("read", s.handleListUpdates))
 	mux.Handle("GET /api/v1/admin/store/subscriptions", s.adminOrToken("read", s.handleListSubscriptions))
@@ -318,7 +321,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	// plaintext to any caller. Clients learn nothing except whether auth
 	// is configured.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"configured": s.adminKey != "",
-		"signed_in":  s.adminKey != "" && s.checkAdmin(r),
+		"configured":        s.adminKey != "",
+		"signed_in":         s.adminKey != "" && s.checkAdmin(r),
+		"tailscale_sign_in": s.adminKey != "" && tailscaleDashboardLogin(r) != "",
 	})
 }

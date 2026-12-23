@@ -56,6 +56,7 @@ struct RefreshEntry: Identifiable, Sendable {
     let id: String // deployment_id
     let deviceName: String
     let udid: String
+    let platform: String
     let profileExpiry: Date?
     let nextDue: Date?
     let lastResult: String
@@ -66,9 +67,17 @@ struct RefreshEntry: Identifiable, Sendable {
     let signState: String
     let installState: String
     let appleID: String
+    /// Server verification state (migration 000020): "verified",
+    /// "installed_unverified" or "unknown"; empty on older servers.
+    let verificationState: String
+    let verifiedAt: Date?
 
     var needsAttention: Bool {
         lastResult == "failed" || lastResult == "attention"
+    }
+
+    var isUnverified: Bool {
+        verificationState == "installed_unverified" || lastResult == "unverified"
     }
 
     var daysToExpiry: Int? {
@@ -76,11 +85,29 @@ struct RefreshEntry: Identifiable, Sendable {
         return Calendar.current.dateComponents([.day], from: Date(), to: profileExpiry).day
     }
 
+    var isExpired: Bool {
+        guard let daysToExpiry else { return false }
+        return daysToExpiry < 0
+    }
+
+    /// Health classification mirroring the dashboard's
+    /// deploymentHealth model: attention > expired > unverified >
+    /// unknown > expiring soon > healthy.
+    var health: Health {
+        if needsAttention || jobState == "dead" { return .attention }
+        if isExpired { return .expired }
+        if isUnverified { return .unverified }
+        guard let daysToExpiry else { return .unknown }
+        if daysToExpiry <= 7 { return .expiringSoon }
+        return .healthy
+    }
+
     static func make(from row: TableResponse.Row) -> RefreshEntry {
         RefreshEntry(
             id: row.string("deployment_id"),
             deviceName: row.string("device_name"),
             udid: row.string("udid"),
+            platform: row.string("platform"),
             profileExpiry: ISODate.parse(row.string("profile_expiry_at")),
             nextDue: ISODate.parse(row.string("next_refresh_due_at")),
             lastResult: row.string("last_refresh_result"),
@@ -90,8 +117,87 @@ struct RefreshEntry: Identifiable, Sendable {
             bundleID: row.string("bundle_identifier"),
             signState: row.string("sign_state"),
             installState: row.string("install_state"),
-            appleID: row.string("apple_id")
+            appleID: row.string("apple_id"),
+            verificationState: row.string("verification_state"),
+            verifiedAt: ISODate.parse(row.string("verified_at"))
         )
+    }
+}
+
+/// Per-app health, mirroring the server/dashboard states: verified,
+/// installed-but-unverified, unknown, attention required, expired.
+enum Health: Sendable {
+    case healthy, expiringSoon, unverified, expired, attention, unknown
+
+    /// Higher is worse; used for summary rollup and reminder priority.
+    var severity: Int {
+        switch self {
+        case .healthy: 0
+        case .expiringSoon: 1
+        case .unknown: 1
+        case .unverified: 2
+        case .expired: 3
+        case .attention: 3
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .healthy: "Healthy"
+        case .expiringSoon: "Expiring soon"
+        case .unverified: "Installed · unverified"
+        case .expired: "Expired"
+        case .attention: "Needs attention"
+        case .unknown: "Unknown"
+        }
+    }
+}
+
+/// Rollup of refresh entries into headline counts for Home.
+struct HealthSummary: Sendable {
+    let total: Int
+    var healthy: Int
+    var expiringSoon: Int
+    var unverified: Int
+    var expired: Int
+    var attention: Int
+    var unknown: Int
+
+    static func summarize(_ entries: [RefreshEntry]) -> HealthSummary {
+        var s = HealthSummary(total: entries.count, healthy: 0, expiringSoon: 0,
+                              unverified: 0, expired: 0, attention: 0, unknown: 0)
+        for entry in entries {
+            switch entry.health {
+            case .healthy: s.healthy += 1
+            case .expiringSoon: s.expiringSoon += 1
+            case .unverified: s.unverified += 1
+            case .expired: s.expired += 1
+            case .attention: s.attention += 1
+            case .unknown: s.unknown += 1
+            }
+        }
+        return s
+    }
+
+    /// Worst health present, or .healthy when there are no entries.
+    var worst: Health {
+        if attention > 0 { return .attention }
+        if expired > 0 { return .expired }
+        if unverified > 0 { return .unverified }
+        if unknown > 0 { return .unknown }
+        if expiringSoon > 0 { return .expiringSoon }
+        return .healthy
+    }
+
+    var headline: String {
+        if total == 0 { return "No apps installed yet" }
+        switch worst {
+        case .healthy: return "All your apps are healthy"
+        case .attention: return "\(attention) app\(attention == 1 ? "" : "s") need attention"
+        case .expired: return "\(expired) expired app\(expired == 1 ? "" : "s")"
+        case .unverified: return "\(unverified) app\(unverified == 1 ? "" : "s") installed but unverified"
+        case .unknown, .expiringSoon: return "\(total) app\(total == 1 ? "" : "s") monitored"
+        }
     }
 }
 

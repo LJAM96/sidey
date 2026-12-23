@@ -290,6 +290,7 @@ func (s *Server) handleDeviceRefreshSign(w http.ResponseWriter, r *http.Request)
 		"apple_id":       rc.appleID,
 		"refresh_job_id": rc.refreshID.String(),
 	}
+	s.addTvosTargetParams(r.Context(), rc.deviceID, signFields)
 	if rc.deploymentID != nil {
 		signFields["deployment_id"] = rc.deploymentID.String()
 	}
@@ -404,6 +405,7 @@ func (s *Server) handleDeviceEnsureInstall(w http.ResponseWriter, r *http.Reques
 	if rc.deploymentID != nil {
 		installFields["deployment_id"] = rc.deploymentID.String()
 	}
+	s.addTvosTargetParams(r.Context(), rc.deviceID, installFields)
 	installParams, err := json.Marshal(installFields)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "parameter encoding failed")

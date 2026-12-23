@@ -10,8 +10,13 @@ Follows the proven Phase G flow:
   RemoteServiceDiscoveryService((addr, port)).connect() then
   InstallationProxyService(lockdown=rsd).install_from_local(...)
 
-After the install completes the bundle is looked up via `get_apps` and the
-result is reported so installers can verify centrally.
+After the install completes the bundle is looked up via `get_apps` and a
+single structured verification result (JSON line) is emitted. The control
+plane/device service must only report success when that result is
+verified: a missing bundle, a mismatched version/build, or a missing
+provisioning expiry exits non-zero. (Previously a missing bundle printed
+MISSING but exited 0, so the dashboard showed a successful install for an
+app that was not on the device.)
 
 Usage:
   tvos-install.py --ipa PATH --bundle-identifier BUNDLE_ID
@@ -20,20 +25,132 @@ Usage:
 
 import argparse
 import asyncio
+import plistlib
 import sys
+import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
-from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
-from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
+def profile_expiry_from_mobileprovision(data):
+    """Return the embedded profile's ExpirationDate as ISO8601, or None.
+
+    A .mobileprovision is a CMS-signed blob wrapping a plist; slice the
+    XML plist out of it when present, otherwise parse the data directly.
+    """
+    if not data:
+        return None
+    candidates = [data]
+    start = data.find(b"<?xml")
+    end = data.rfind(b"</plist>")
+    if start >= 0 and end > start:
+        candidates.insert(0, data[start:end + len(b"</plist>")])
+    for candidate in candidates:
+        try:
+            doc = plistlib.loads(candidate)
+        except Exception:  # noqa: BLE001 - try the next slicing
+            continue
+        expiry = doc.get("ExpirationDate") if isinstance(doc, dict) else None
+        if isinstance(expiry, datetime):
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            return expiry.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        if isinstance(expiry, str) and expiry:
+            return expiry
+    return None
+
+
+def read_ipa_info(ipa_path):
+    """Read bundle id, version, build and profile expiry from a signed IPA."""
+    info = {"bundle_identifier": "", "version": "", "build": "", "profile_expiry_at": None}
+    with zipfile.ZipFile(ipa_path) as z:
+        names = z.namelist()
+        plist_name = next(
+            (n for n in names if n.endswith(".app/Info.plist") or n.endswith("/Info.plist")),
+            None,
+        )
+        if plist_name:
+            doc = plistlib.loads(z.read(plist_name))
+            info["bundle_identifier"] = doc.get("CFBundleIdentifier", "") or ""
+            info["version"] = str(doc.get("CFBundleShortVersionString", "") or "")
+            info["build"] = str(doc.get("CFBundleVersion", "") or doc.get("CFBundleDisplayVersion", "") or "")
+        provision_name = next((n for n in names if n.endswith("embedded.mobileprovision")), None)
+        if provision_name:
+            info["profile_expiry_at"] = profile_expiry_from_mobileprovision(z.read(provision_name))
+    return info
+
+
+def build_verification(expected_bundle, observed, info):
+    """Build the structured verification contract from a get_apps result.
+
+    observed is the get_apps entry for the bundle (a mapping, possibly
+    None when the bundle is absent). Verified requires: bundle present,
+    observed version/build (when the device reports them) matching the
+    IPA, and a real profile expiry read from the signed IPA.
+    """
+    result = {
+        "status": "missing",
+        "verified": False,
+        "bundle_identifier": expected_bundle,
+        "signed_bundle_identifier": expected_bundle,
+        "version": info.get("version", ""),
+        "build": info.get("build", ""),
+        "build_number": info.get("build", ""),
+        "profile_expiry_at": info.get("profile_expiry_at"),
+    }
+    if not observed:
+        return result
+    result["status"] = "unverified"
+    observed_version = str(
+        observed.get("CFBundleShortVersionString", "") or observed.get("Version", "") or ""
+    )
+    observed_build = str(
+        observed.get("CFBundleVersion", "") or observed.get("Build", "") or ""
+    )
+    if observed_version and info.get("version") and observed_version != info["version"]:
+        result["status"] = "mismatch"
+        result["observed_version"] = observed_version
+        return result
+    if observed_build and info.get("build") and observed_build != info["build"]:
+        result["status"] = "mismatch"
+        result["observed_build"] = observed_build
+        return result
+    if observed_version:
+        result["version"] = observed_version
+    if observed_build:
+        result["build"] = observed_build
+        result["build_number"] = observed_build
+    if not result["profile_expiry_at"]:
+        return result
+    result["status"] = "ok"
+    result["verified"] = True
+    return result
 
 
 async def main():
+    # Imported lazily so the pure verification helpers above stay testable
+    # without pymobiledevice3 installed.
+    from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, help="signed IPA to install")
     parser.add_argument("--bundle-identifier", required=True, help="bundle id of the IPA (for post-install verify)")
     parser.add_argument("--endpoint-file", default="/run/sidey/tvs-endpoint", help="RSD endpoint file written by tvos-tunnel.py")
     parser.add_argument("--refresh", action="store_true", help="upgrade an existing install (Upgrade command) instead of Install")
     args = parser.parse_args()
+
+    try:
+        info = read_ipa_info(args.ipa)
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not read signed IPA metadata: {exc}", flush=True)
+        return 1
+    if info["bundle_identifier"] and info["bundle_identifier"] != args.bundle_identifier:
+        print(
+            f"bundle mismatch: IPA is {info['bundle_identifier']}, expected {args.bundle_identifier}",
+            flush=True,
+        )
+        return 1
 
     with open(args.endpoint_file) as f:
         host, port = f.read().split()
@@ -56,12 +173,21 @@ async def main():
         await proxy.install_from_local(Path(args.ipa), handler=prog)
         print("INSTALL COMPLETE", flush=True)
 
-    # Verify the bundle is present on the device.
+    # Verify the bundle is present on the device. A missing or unverifiable
+    # bundle is a failure: exit non-zero so callers cannot report success.
+    import json
+
     apps = await proxy.get_apps(bundle_identifiers=[args.bundle_identifier])
-    if args.bundle_identifier in apps:
+    observed = apps.get(args.bundle_identifier) if isinstance(apps, dict) else None
+    if observed is None and isinstance(apps, dict) and args.bundle_identifier in apps:
+        observed = apps[args.bundle_identifier]
+    result = build_verification(args.bundle_identifier, observed, info)
+    print(json.dumps(result), flush=True)
+    if result["verified"]:
         print(f"FOUND {args.bundle_identifier}", flush=True)
-    else:
-        print(f"MISSING {args.bundle_identifier}", flush=True)
+        return 0
+    print(f"MISSING {args.bundle_identifier} status={result['status']}", flush=True)
+    return 1
 
 
 if __name__ == "__main__":

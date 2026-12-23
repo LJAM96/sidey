@@ -1,12 +1,12 @@
 # Initial pairing without VirtualHere
 
-Sidey stores its trusted RemotePairing record on the Linux host that runs the wireless tunnel. The phone needs a reachable LAN or tailnet address after USB is removed.
+Sidey stores the iPhone's trusted Lockdown and RemotePairing records on the Linux host that runs the wireless tunnel. On a flat LAN the tunnel can use Apple's CoreDevice proxy over the Wi-Fi Lockdown service (TCP 62078). When the phone is only reachable over a tailnet, its lockdown listener may not accept remote connections and the tunnel uses RemotePairing instead. iOS chooses the RemotePairing port at boot; Sidey remembers the last working port and discovers a new one with Bonjour or a bounded scan. The phone needs a reachable LAN or tailnet address after USB is removed.
 
 ## Pair from desktop Chrome or Edge
 
-1. Configure `SIDEY_DEVICE_UDID`, `SIDEY_DEVICE_IP`, and `SIDEY_PAIRING_PORT` in `/etc/sidey/device.env`. Install the updated device-service package and its systemd socket and service files. Enable `sidey-pairing.socket`. The control plane reaches it over the existing `/run/sidey` mount.
-2. Sign in to the HTTPS dashboard and select **Pair iPhone over USB**. Connect and unlock the phone, choose it in the browser’s USB picker, and approve **Trust** on the phone when prompted.
-3. Wait for **Paired**. Sidey verifies the staged record directly over the configured private network before saving it. Then unplug the phone and start or restart `sidey-wireless-tunnel` if it has yet to come up. Check that the device appears online in the dashboard.
+1. Configure `SIDEY_DEVICE_UDID` and `SIDEY_DEVICE_IP` in `/etc/sidey/device.env`. `SIDEY_PAIRING_PORT` is an optional hint; iOS changes the port at boot and the tunnel discovers it automatically. Install the updated device-service package and its systemd socket and service files. Enable `sidey-pairing.socket`. The control plane reaches it over the existing `/run/sidey` mount.
+2. Sign in to the HTTPS dashboard and select **Pair iPhone over USB**. Connect and unlock the phone, choose it in the browser’s USB picker, and approve **Trust** on the phone when prompted. The pairing helper pauses `sidey-wireless-tunnel` for the session so it cannot hold a second lockdown session on the phone.
+3. Wait for **Pairing complete**. Sidey verifies the staged record over the configured private network, saves it, and starts the wireless tunnel again. Unplug the phone and check that the device appears online in the dashboard. If the phone reboots, the tunnel finds the new RemotePairing port on its own.
 
 The dashboard uses desktop WebUSB and the pinned MIT-licensed webmuxd transport. Pairing messages travel through a temporary same-origin administrator WebSocket to the Linux host. The browser never receives the saved keys. Chrome needs to claim the iPhone USB interface. The OS or another application can hold that interface. If this happens, use the USB/IP or direct USB path. Chrome on iPhone and iPad lacks this API. [Chrome WebUSB](https://developer.chrome.com/docs/capabilities/usb), [Chrome for iPhone and iPad](https://support.google.com/chrome/answer/12576972), [webmuxd](https://github.com/hack-different/webmuxd)
 
@@ -26,8 +26,18 @@ Run the same pairing helper on the Sidey host for either attachment method:
 ```sh
 sudo systemd-run --wait --pipe --collect \
   --property=EnvironmentFile=/etc/sidey/device.env \
+  --property=Environment=SIDEY_TUNNEL_SERVICE=sidey-wireless-tunnel.service \
   /opt/sidey/venv-pmd3/bin/python3 /opt/sidey/current/scripts/pair-device.py
 ```
+
+## Pair an Apple TV from the dashboard
+
+1. Enable the tvOS device service: install the packaged `sidey-tvos-pairing.service` and the updated `sidey-device.service`, then reload systemd. Run `systemctl enable --now sidey-tvos-pairing.service`. The control plane reaches it over `/run/sidey/tvos-pairing.sock`; no PIN or key is ever stored in the browser.
+2. On the Apple TV open **Settings → Remotes and Devices → Remote App and Devices** and choose **Add Device**. The TV shows a six-digit PIN while its pairing window is open.
+3. In the dashboard select **Pair Apple TV**. Use **Scan** to list Apple TVs advertising `_remotepairing-manual-pairing._tcp`, or enter the TV's address and RemotePairing port manually. Bonjour only crosses a LAN; over a tailnet use the TV's reachable address and a route to it.
+4. Enter the PIN and a display name, then select **Pair Apple TV**. On success Sidey writes the RemotePairing record on the host, registers the device as `tvos`, and stores the address, port and identifier for install and refresh jobs.
+
+The pair record is network-scoped: it must be created by the same host that runs the tvOS tunnel. Re-pair if the pairing state on the host is replaced.
 
 ## Hardware qualification
 

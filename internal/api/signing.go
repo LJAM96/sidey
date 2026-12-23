@@ -502,12 +502,21 @@ func (s *Server) handleUploadSignedArtifact(w http.ResponseWriter, r *http.Reque
 		"bundle_id":     signedBundleID,
 		"source_job_id": req.JobID.String(),
 	}
+	var signParams struct {
+		RefreshJobID     *uuid.UUID `json:"refresh_job_id"`
+		DeploymentID     *uuid.UUID `json:"deployment_id"`
+		DeviceIP         string     `json:"device_ip"`
+		DevicePort       any        `json:"device_port"`
+		DeviceIdentifier string     `json:"device_identifier"`
+	}
+	_ = json.Unmarshal(signParamsRaw, &signParams)
+	if signParams.DeviceIP != "" {
+		installParams["device_ip"] = signParams.DeviceIP
+		installParams["device_port"] = signParams.DevicePort
+		installParams["device_identifier"] = signParams.DeviceIdentifier
+	}
 	installKey := uuid.New().String()
 	if signParent != nil {
-		var signParams struct {
-			RefreshJobID *uuid.UUID `json:"refresh_job_id"`
-			DeploymentID *uuid.UUID `json:"deployment_id"`
-		}
 		if err := json.Unmarshal(signParamsRaw, &signParams); err == nil && signParams.RefreshJobID != nil {
 			installParams["refresh_job_id"] = signParams.RefreshJobID.String()
 			if signParams.DeploymentID != nil {

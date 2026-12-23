@@ -125,6 +125,135 @@ private func rowsData(_ rows: [[String: Any]]) throws -> Data {
     }
 }
 
+@Suite struct RefreshHealthTests {
+    private func entry(
+        result: String = "ok",
+        verification: String = "verified",
+        expiryDays: Double? = 30,
+        jobState: String = "",
+        error: String = ""
+    ) -> RefreshEntry {
+        var row: [String: Any] = [
+            "deployment_id": "dep-h1", "device_name": "Phone", "udid": "u",
+            "platform": "ios",
+            "next_refresh_due_at": NSNull(),
+            "last_refresh_result": result, "last_refresh_error": error,
+            "refresh_job_state": jobState, "app_name": "Apollo",
+            "bundle_identifier": "com.example.apollo",
+            "sign_state": "", "install_state": "", "apple_id": "dev@example.com",
+            "verification_state": verification,
+        ]
+        if let expiryDays {
+            row["profile_expiry_at"] = Date.now.addingTimeInterval(expiryDays * 86400).ISO8601Format()
+        }
+        if verification == "verified" {
+            row["verified_at"] = Date.now.ISO8601Format()
+        }
+        return RefreshEntry.make(from: TableResponse.Row(row))
+    }
+
+    @Test func verifiedFutureIsHealthy() {
+        let e = entry()
+        #expect(e.health == .healthy)
+        #expect(e.verificationState == "verified")
+        #expect(e.verifiedAt != nil)
+        #expect(!e.isUnverified)
+        #expect(!e.isExpired)
+    }
+
+    @Test func unverifiedByStateIsUnverifiedHealth() {
+        let e = entry(verification: "installed_unverified")
+        #expect(e.health == .unverified)
+        #expect(e.isUnverified)
+    }
+
+    @Test func unverifiedByResultIsUnverifiedHealth() {
+        let e = entry(result: "unverified", verification: "")
+        #expect(e.health == .unverified)
+    }
+
+    @Test func expiredProfileIsExpiredHealth() {
+        let e = entry(expiryDays: -2)
+        #expect(e.health == .expired)
+        #expect(e.isExpired)
+    }
+
+    @Test func attentionBeatsExpiredAndUnverified() {
+        let e = entry(result: "attention", verification: "installed_unverified", expiryDays: -1)
+        #expect(e.health == .attention)
+    }
+
+    @Test func deadJobIsAttention() {
+        #expect(entry(jobState: "dead").health == .attention)
+    }
+
+    @Test func missingExpiryIsUnknown() {
+        #expect(entry(verification: "unknown", expiryDays: nil).health == .unknown)
+    }
+
+    @Test func soonExpiryIsExpiringSoon() {
+        #expect(entry(expiryDays: 3).health == .expiringSoon)
+    }
+
+    @Test func summaryCountsAndHeadline() {
+        let entries = [entry(), entry(verification: "installed_unverified"),
+                       entry(expiryDays: -1), entry(result: "failed")]
+        let s = HealthSummary.summarize(entries)
+        #expect(s.total == 4)
+        #expect(s.healthy == 1)
+        #expect(s.unverified == 1)
+        #expect(s.expired == 1)
+        #expect(s.attention == 1)
+        #expect(s.worst == .attention)
+        #expect(s.headline.contains("need attention"))
+    }
+
+    @Test func emptySummaryIsHealthyHeadline() {
+        let s = HealthSummary.summarize([])
+        #expect(s.total == 0)
+        #expect(s.headline == "No apps installed yet")
+    }
+
+    @Test func classifySeparatesUnverifiedAndExpiredAttention() async {
+        let all = [entry(), entry(verification: "installed_unverified"), entry(expiryDays: -1)]
+        let c = await HomeModel.classify(all)
+        #expect(c.unverified.count == 1)
+        #expect(c.attention.count == 1) // expired counts as action-required
+        #expect(c.expiring.map { $0.health } == [.expired])
+    }
+
+    @Test func remindersPrioritiseAttentionAndCoverUnverified() {
+        let entries = [entry(expiryDays: 3), entry(verification: "installed_unverified"),
+                       entry(result: "attention", error: "2FA required")]
+        let items = ExpiryReminders.reminderItems(for: entries)
+        #expect(items.count == 3)
+        #expect(items[0].title.contains("needs attention"))
+        #expect(items[0].delaySeconds < 3600)
+        #expect(items.contains { $0.title.contains("unverified") && $0.delaySeconds < 3600 })
+        #expect(items.contains { $0.title.contains("profile expiring") })
+    }
+
+    @Test func remindersDefaultEnabledUntilOptedOut() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: ExpiryReminders.enabledKey)
+        defer {
+            if let previous { defaults.set(previous, forKey: ExpiryReminders.enabledKey) }
+            else { defaults.removeObject(forKey: ExpiryReminders.enabledKey) }
+        }
+        defaults.removeObject(forKey: ExpiryReminders.enabledKey)
+        #expect(ExpiryReminders.isEnabled) // unset -> on (matches Settings toggle default)
+        defaults.set(false, forKey: ExpiryReminders.enabledKey)
+        #expect(!ExpiryReminders.isEnabled)
+        defaults.set(true, forKey: ExpiryReminders.enabledKey)
+        #expect(ExpiryReminders.isEnabled)
+    }
+
+    @Test func remindersSkipHealthyAndUnknown() {
+        let items = ExpiryReminders.reminderItems(for: [entry(), entry(verification: "unknown", expiryDays: nil)])
+        #expect(items.isEmpty)
+    }
+}
+
 @Suite struct ISODateTests {
     @Test(arguments: [
         ("2026-10-12T09:00:00.000Z", true),

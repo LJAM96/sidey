@@ -273,6 +273,7 @@ func (s *Server) handleAdminDeploy(w http.ResponseWriter, r *http.Request) {
 		"apple_id":     appleID,
 		"source_url":   s.selfSourceURL(r),
 	}
+	s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 	var signJobID uuid.UUID
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)
@@ -487,6 +488,7 @@ func (s *Server) handleInstallLiveContainer(w http.ResponseWriter, r *http.Reque
 		"is_container": true,
 		"source_url":   s.selfSourceURL(r),
 	}
+	s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 	var signJobID uuid.UUID
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)
@@ -554,6 +556,7 @@ func (s *Server) handleLiveContainerPush(w http.ResponseWriter, r *http.Request)
 		"target":      "livecontainer",
 		"bundle_id":   bundleID,
 	}
+	s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 	var jobID uuid.UUID
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)
@@ -645,6 +648,7 @@ func (s *Server) handleLiveContainerP12Push(w http.ResponseWriter, r *http.Reque
 		"target":      "livecontainer",
 		"bundle_id":   bundleID,
 	}
+	s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 	var jobID uuid.UUID
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)
@@ -710,6 +714,7 @@ func (s *Server) handleInstalledApps(w http.ResponseWriter, r *http.Request) {
 		"device_type": platform,
 		"bundle_id":   bundleID,
 	}
+	s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 	var jobID uuid.UUID
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)

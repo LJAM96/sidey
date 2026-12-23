@@ -1362,6 +1362,7 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 			"target":      "livecontainer",
 			"bundle_id":   "com.kdt.livecontainer",
 		}
+		s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 		var jobID uuid.UUID
 		err = s.pool.QueryRow(r.Context(), `
 			INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)
@@ -1407,6 +1408,7 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 			"apple_id":     appleID,
 			"source_url":   s.selfSourceURL(r),
 		}
+		s.addTvosTargetParams(r.Context(), req.DeviceID, params)
 		var signJobID uuid.UUID
 		err = s.pool.QueryRow(r.Context(), `
 			INSERT INTO jobs (job_type, device_id, parameters, max_attempts, idempotency_key)

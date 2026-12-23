@@ -69,15 +69,16 @@ func (s *Service) recordDirectInstall(ctx context.Context, tx pgx.Tx, job *Job) 
 			RETURNING id
 		)
 		INSERT INTO installation_records (deployment_id, installed_version, installed_build,
-			installed_bundle_identifier, provisioning_expiry_at, verified_at, signed_artifact_id, install_job_id)
-		SELECT deployment.id, a.version, a.build_number, sa.signed_bundle_identifier, $4, now(), sa.id, $6
+			installed_bundle_identifier, provisioning_expiry_at, verified_at, verification_state, signed_artifact_id, install_job_id)
+		SELECT deployment.id, a.version, a.build_number, sa.signed_bundle_identifier, $4, now(), $7, sa.id, $6
 		FROM deployment, signed_artifacts sa JOIN artifacts a ON a.id = sa.source_artifact_id
 		WHERE sa.id = $5
 		ON CONFLICT (deployment_id) DO UPDATE SET
 			installed_version = EXCLUDED.installed_version, installed_build = EXCLUDED.installed_build,
 			installed_bundle_identifier = EXCLUDED.installed_bundle_identifier,
 			provisioning_expiry_at = EXCLUDED.provisioning_expiry_at, verified_at = EXCLUDED.verified_at,
+			verification_state = EXCLUDED.verification_state,
 			signed_artifact_id = EXCLUDED.signed_artifact_id, install_job_id = EXCLUDED.install_job_id`,
-		job.DeviceID, channel, expiry.Add(-s.refreshLead), expiry, params.ArtifactID, job.ID)
+		job.DeviceID, channel, expiry.Add(-s.refreshLead), expiry, params.ArtifactID, job.ID, VerificationVerified)
 	return err
 }

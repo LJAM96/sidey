@@ -12,18 +12,23 @@ import re
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 
-from pymobiledevice3.exceptions import RemotePairingCompletedError
-from pymobiledevice3.lockdown import LockdownClient, create_using_usbmux
+from pymobiledevice3.exceptions import RemotePairingCompletedError, SessionActiveError
+from pymobiledevice3.lockdown import LockdownClient, create_using_tcp, create_using_usbmux
 from pymobiledevice3.pair_records import create_pairing_records_cache_folder, get_remote_pairing_record_filename
-from pymobiledevice3.remote.tunnel_service import RemotePairingLockdownService, RemotePairingTunnelService
+from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy, RemotePairingLockdownService, RemotePairingTunnelService
 from pymobiledevice3.service_connection import ServiceConnection
+
+from pairing_ports import candidate_ports, save_port
 
 MAX_DATA = 64 * 1024
 MAX_CHANNELS = 8
 LOCKDOWN_PORT = 62078
+PAIRING_MARKER = Path(os.environ.get("SIDEY_PAIRING_MARKER", "/run/sidey/pairing-active"))
+TUNNEL_SERVICE = os.environ.get("SIDEY_TUNNEL_SERVICE", "").strip()
 
 
 class PairingError(Exception):
@@ -160,11 +165,17 @@ def target():
         raise PairingError("Set SIDEY_DEVICE_UDID in the host configuration.")
     try:
         address = ipaddress.ip_address(os.environ.get("SIDEY_DEVICE_IP", ""))
-        port = int(os.environ.get("SIDEY_PAIRING_PORT", "49152"))
-        if address.is_unspecified or address.is_multicast or address.is_loopback or not 1 <= port <= 65535:
+        raw_port = os.environ.get("SIDEY_PAIRING_PORT", "").strip()
+        port = int(raw_port) if raw_port else None
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or address.is_loopback
+            or (port is not None and not 1 <= port <= 65535)
+        ):
             raise ValueError()
     except ValueError as exc:
-        raise PairingError("Set the iPhone’s reachable IP address and pairing port in the host configuration.") from exc
+        raise PairingError("Set the iPhone’s reachable IP address in the host configuration.") from exc
     return udid, str(address), port
 
 
@@ -195,8 +206,51 @@ def exclusive_pairing(vault):
         yield
 
 
+def set_pairing_marker(active):
+    """Tell the tunnel unit that a USB pairing session owns the device."""
+    try:
+        if active:
+            PAIRING_MARKER.parent.mkdir(parents=True, exist_ok=True)
+            PAIRING_MARKER.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        else:
+            PAIRING_MARKER.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def control_tunnel(action):
+    """Stop or start the configured wireless tunnel around a pairing session."""
+    if not TUNNEL_SERVICE or os.geteuid() != 0:
+        return
+    try:
+        subprocess.run(
+            ["systemctl", action, TUNNEL_SERVICE],
+            check=False,
+            timeout=30,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Sidey could not {action} {TUNNEL_SERVICE}: {exc}", file=sys.stderr)
+
+
 async def pair_device(report, browser=None):
     udid, address, port = target()
+    print("Sidey pairing: pausing the wireless tunnel", file=sys.stderr, flush=True)
+    set_pairing_marker(True)
+    control_tunnel("stop")
+    try:
+        await _pair_device(udid, address, port, report, browser)
+        print("Sidey pairing: USB flow finished", file=sys.stderr, flush=True)
+    finally:
+        # Remove the marker before starting the tunnel: the unit refuses to
+        # start while it exists.
+        print("Sidey pairing: resuming the wireless tunnel", file=sys.stderr, flush=True)
+        set_pairing_marker(False)
+        control_tunnel("start")
+
+
+async def _pair_device(udid, address, port, report, browser):
     vault = create_pairing_records_cache_folder()
     destination = vault / f"{get_remote_pairing_record_filename(udid)}.plist"
     lockdown_destination = vault / f"{udid}.plist"
@@ -209,42 +263,95 @@ async def pair_device(report, browser=None):
         if destination.is_file():
             shutil.copyfile(destination, staged)
 
-        await report("Checking the connected iPhone…")
+        remote_record_ready = False
+        await report("Checking the connected iPhone over USB…")
         async with await create_lockdown(udid, working_dir, browser) as lockdown:
             if not lockdown.udid or lockdown.udid.casefold() != udid.casefold():
                 raise PairingError("The connected iPhone does not match the device configured on the host.")
-            if not await lockdown.validate_pairing():
+            # create_lockdown() has already validated the staged record through
+            # _handle_autopair(), which starts a lockdown session. Calling
+            # validate_pairing() again here would send a second StartSession with
+            # the same HostID, and the iPhone replies "SessionActive".
+            if not lockdown.paired:
                 await report("Unlock the iPhone, tap Trust, and enter its passcode.")
                 await lockdown.pair(timeout=80)
                 if not await lockdown.validate_pairing():
                     raise PairingError("The iPhone did not establish a trusted session.")
-            await lockdown.set_enable_wifi_connections(True)
-
-            await report("Creating the wireless pairing record…")
-            remote = await USBRemotePairing.create(lockdown)
-            remote.staged_record = staged
             try:
+                await lockdown.set_enable_wifi_connections(True)
+            except Exception as exc:
+                print(f"Sidey Wi-Fi pairing enable failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                raise PairingError("USB trust failed while enabling Wi-Fi pairing. Unlock the iPhone, tap Trust, enter its passcode, and retry.") from exc
+
+            await report("Preparing wireless access…")
+            try:
+                remote = await USBRemotePairing.create(lockdown)
                 try:
-                    await remote.connect(autopair=True)
-                except RemotePairingCompletedError:
-                    pass  # The device closes this connection after pairing.
-            finally:
-                await remote.close()
-            if not staged.is_file():
-                raise PairingError("The iPhone did not return a wireless pairing record.")
+                    remote.staged_record = staged
+                    try:
+                        await remote.connect(autopair=True)
+                    except RemotePairingCompletedError:
+                        pass  # The device closes this connection after pairing.
+                    remote_record_ready = staged.is_file()
+                finally:
+                    await remote.close()
+            except Exception as exc:
+                # Some iOS versions do not expose this service over USB. The
+                # wireless tunnel can still use the Lockdown record on a LAN.
+                print(f"Sidey optional USB RemotePairing setup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
 
-        await report("Checking the pairing record over the private network…")
-        wireless = WirelessRemotePairing(udid, address, port, connect_timeout=10)
-        wireless.staged_record = staged
-        try:
-            await asyncio.wait_for(wireless.connect(autopair=False), timeout=20)
-        except (OSError, TimeoutError) as exc:
-            raise PairingError("The host could not verify pairing over Wi-Fi. Check the configured address and private network.") from exc
-        finally:
-            await wireless.close()
+        await report("Checking wireless access…")
+        wireless_error = None
+        verified_port = None
+        if remote_record_ready and staged.is_file():
+            for candidate in candidate_ports(port):
+                wireless = WirelessRemotePairing(udid, address, candidate, connect_timeout=8)
+                wireless.staged_record = staged
+                try:
+                    await asyncio.wait_for(wireless.connect(autopair=False), timeout=12)
+                    verified_port = candidate
+                    break
+                except Exception as exc:
+                    wireless_error = exc
+                finally:
+                    await wireless.close()
 
-        staged.chmod(0o600)
-        os.replace(staged, destination)
+        core_error = None
+        if verified_port is None:
+            stage = "opening the Wi-Fi Lockdown session"
+            try:
+                async with await create_using_tcp(
+                    address,
+                    identifier=udid,
+                    autopair=False,
+                    pairing_records_cache_folder=working_dir,
+                    port=LOCKDOWN_PORT,
+                ) as network_lockdown:
+                    stage = "validating the USB trust record over Wi-Fi"
+                    if not await network_lockdown.validate_pairing():
+                        raise PairingError("The iPhone did not accept its USB pairing record over Wi-Fi.")
+                    stage = "opening the CoreDevice service"
+                    proxy = await CoreDeviceTunnelProxy.create(network_lockdown)
+                    try:
+                        stage = "starting the CoreDevice tunnel"
+                        async with proxy.start_tcp_tunnel():
+                            pass
+                    finally:
+                        await proxy.close()
+            except Exception as exc:
+                core_error = exc
+
+        if verified_port is not None:
+            save_port(verified_port)
+        elif core_error is not None:
+            detail = type(core_error).__name__
+            if wireless_error is not None:
+                detail += f", RemotePairing: {type(wireless_error).__name__}"
+            print(f"Sidey optional wireless verification failed ({detail})", file=sys.stderr)
+
+        if remote_record_ready:
+            staged.chmod(0o600)
+            os.replace(staged, destination)
         if staged_lockdown.is_file():
             staged_lockdown.chmod(0o600)
             os.replace(staged_lockdown, lockdown_destination)
@@ -258,22 +365,36 @@ async def relay_session():
     async def report(message):
         await browser.send(b"S", data=message.encode())
 
+    print("Sidey pairing relay: session started", file=sys.stderr, flush=True)
     receiving = asyncio.create_task(browser.receive())
     pairing = asyncio.create_task(asyncio.wait_for(pair_device(report, browser), timeout=165))
     try:
         await asyncio.wait((receiving, pairing), return_when=asyncio.FIRST_COMPLETED)
+        print(
+            f"Sidey pairing relay: wait returned (browser closed={receiving.done()}, pairing done={pairing.done()})",
+            file=sys.stderr,
+            flush=True,
+        )
         if receiving.done():
             receiving.result()
         if pairing.done():
             pairing.result()
-            await browser.send(b"F", data="Paired. The Linux host verified the record over Wi-Fi.".encode())
+            message = "Pairing complete. The wireless tunnel is starting; the device will appear online shortly."
+            if not TUNNEL_SERVICE:
+                message = "Pairing complete. Start the wireless tunnel to bring the device online."
+            print("Sidey pairing relay: sending success frame", file=sys.stderr, flush=True)
+            await browser.send(b"F", data=message.encode())
     except asyncio.IncompleteReadError:
-        pass  # Browser closed the session.
+        print("Sidey pairing relay: browser closed the session first", file=sys.stderr, flush=True)
     except PairingError as exc:
+        print(f"Sidey pairing relay: pairing error: {exc}", file=sys.stderr, flush=True)
         await browser.send(b"E", data=str(exc).encode())
+    except SessionActiveError:
+        print("Sidey pairing relay: SessionActiveError", file=sys.stderr, flush=True)
+        await browser.send(b"E", data=b"Another app or an earlier attempt still holds the iPhone's lockdown session. Unplug and reconnect the iPhone, close Finder/iTunes/Xcode and other pairing tabs, wait a minute, and retry.")
     except Exception as exc:
-        print(f"Sidey pairing failed: {type(exc).__name__}", file=sys.stderr)
-        await browser.send(b"E", data=b"Pairing failed. Unlock the iPhone, check its private network, and try again.")
+        print(f"Sidey pairing failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        await browser.send(b"E", data=b"USB pairing failed unexpectedly. Check the server pairing logs and try again.")
     finally:
         receiving.cancel()
         pairing.cancel()
@@ -294,9 +415,14 @@ async def native_session():
         await asyncio.wait_for(pair_device(report), timeout=165)
     except PairingError as exc:
         sys.exit(str(exc))
+    except SessionActiveError:
+        sys.exit("Another app or an earlier attempt still holds the iPhone's lockdown session. Unplug and reconnect the iPhone, close Finder/iTunes/Xcode and other pairing apps, wait a minute, and retry.")
     except Exception as exc:
         sys.exit(f"Pairing failed ({type(exc).__name__}). Check USB, unlock the iPhone, and check its private network.")
-    print("Paired. The Linux host verified the record over Wi-Fi.")
+    if TUNNEL_SERVICE:
+        print("Paired. The wireless tunnel is starting.")
+    else:
+        print("Paired. Start the wireless tunnel to bring the device online.")
 
 
 if __name__ == "__main__":

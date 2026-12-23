@@ -67,6 +67,15 @@ with zipfile.ZipFile(ipa) as z:
 print(info.get("CFBundleShortVersionString", ""))
 PY
 )"
+BUILD="$("$VENV_PY" - "$IPA_PATH" <<'PY'
+import plistlib, sys, zipfile
+ipa = sys.argv[1]
+with zipfile.ZipFile(ipa) as z:
+    name = next(n for n in z.namelist() if n.endswith("/Info.plist"))
+    info = plistlib.loads(z.read(name))
+print(info.get("CFBundleVersion", ""))
+PY
+)"
 echo "bundle id: $BUNDLE_ID"
 
 # Confirm the paired TV is reachable and has the expected identity before signing.
@@ -90,6 +99,10 @@ plumesign sign --apple-id --udid "$DEVICE_UDID" -u "$SIDEY_APPLE_ID" \
     --output-provision "$IO_DIR/embedded.mobileprovision"
 
 # 4. Install (or upgrade/refresh) over the tunnel (unprivileged).
+# tvos-install.py is the verification authority: it emits the structured
+# JSON contract (status/verified/bundle/version/build/profile_expiry_at)
+# and exits non-zero when the bundle is missing or unverifiable. Under
+# `set -e` that failure aborts this wrapper before any success lines.
 REFRESH_ARGS=()
 [ "$REFRESH" = 1 ] && REFRESH_ARGS+=(--refresh)
 "$VENV_PY" "$SCRIPT_DIR/tvos-install.py" \
@@ -98,9 +111,11 @@ REFRESH_ARGS=()
     --endpoint-file "$RSD_ENDPOINT_FILE" \
     "${REFRESH_ARGS[@]}"
 
-# Machine-readable result lines for the Go helper to record centrally.
+# Machine-readable result lines for callers; the JSON contract line from
+# tvos-install.py above is the authoritative verification result.
 echo "SIDEY_BUNDLE_ID=$BUNDLE_ID"
 echo "SIDEY_VERSION=$VERSION"
+echo "SIDEY_BUILD=$BUILD"
 echo "SIDEY_SIGNED_IPA=$IO_DIR/signed.ipa"
 echo "SIDEY_PROVISION=$IO_DIR/embedded.mobileprovision"
 echo "Done."

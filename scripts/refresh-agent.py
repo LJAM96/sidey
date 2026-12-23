@@ -281,9 +281,19 @@ def run_job(key, job):
         tail = (tail + f"\n[timed out after {JOB_TIMEOUT_SECONDS}s]").strip()[-2000:]
     if rc == 0:
         expiry = extract_expiry(captured)
-        log(f"job {job_id}: completed in {duration}s"
-            + (f"; profile expiry {expiry}" if expiry else "; no expiry reported"))
-        result = {"verified": True, "duration_seconds": duration, "profile_expiry_at": expiry}
+        if not expiry:
+            # Exit-code-only success is not a verified install: without a
+            # confirmed profile expiry the control plane cannot schedule
+            # the next renewal safely.
+            log(f"job {job_id}: FAILED verification (no profile expiry reported)")
+            post_status(key, job_id, "failed",
+                        error_category="verification_failed",
+                        error_details="installer exited 0 but did not report a verified "
+                                      "bundle and profile expiry")
+            return
+        log(f"job {job_id}: completed in {duration}s; profile expiry {expiry}")
+        result = {"status": "verified", "verified": True,
+                  "duration_seconds": duration, "profile_expiry_at": expiry}
         post_status(key, job_id, "completed", progress=100, result=result)
     else:
         log(f"job {job_id}: FAILED (rc={rc})")

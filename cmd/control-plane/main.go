@@ -66,6 +66,26 @@ func main() {
 	server := api.NewServerWithLimits(pool, logger, auditClient, jobService, artifactStore,
 		os.Getenv("SIDEY_ADMIN_API_KEY"), int64(envInt("SIDEY_MAX_ARTIFACT_BYTES", 4<<30)))
 
+	deviceSocket := envOr("SIDEY_DEVICE_SOCKET", "/run/sidey/device.sock")
+	tailscaleSocket, tailscaleLogin := os.Getenv("SIDEY_TAILSCALE_SOCKET"), os.Getenv("SIDEY_TAILSCALE_LOGIN")
+	var tailscaleServer *http.Server
+	if tailscaleSocket != "" || tailscaleLogin != "" {
+		if tailscaleSocket == "" || tailscaleLogin == "" || os.Getenv("SIDEY_ADMIN_API_KEY") == "" {
+			logger.Error("Tailscale sign-in requires a socket, login, and admin key")
+			os.Exit(1)
+		}
+		if filepath.Clean(tailscaleSocket) == filepath.Clean(deviceSocket) {
+			logger.Error("Tailscale and device sockets must use different paths")
+			os.Exit(1)
+		}
+		tailscaleServer, err = listenUnixHTTP(tailscaleSocket, server.TailscaleHandler(tailscaleLogin), 0o700, 0o600)
+		if err != nil {
+			logger.Error("Tailscale socket not started", "path", tailscaleSocket, "error", err)
+			os.Exit(1)
+		}
+		logger.Info("Tailscale dashboard socket listening", "path", tailscaleSocket)
+	}
+
 	// Refresh scheduler: enqueues refresh jobs for deployments whose profile
 	// is within the lead window of expiry.
 	sched := scheduler.NewService(pool, logger, jobService, auditClient, refreshLead)
@@ -244,8 +264,7 @@ func main() {
 	// owner (0700). The local device service is trusted without a bearer key;
 	// the remote-node path (agent keys) remains unchanged for optional
 	// multi-site deployments.
-	deviceSocket := envOr("SIDEY_DEVICE_SOCKET", "/run/sidey/device.sock")
-	deviceServer, err := listenDeviceSocket(deviceSocket, server)
+	deviceServer, err := listenUnixHTTP(deviceSocket, server.DeviceHandler(), 0o770, 0o660)
 	if err != nil {
 		logger.Warn("device socket not started", "path", deviceSocket, "error", err)
 	} else if deviceServer != nil {
@@ -259,30 +278,46 @@ func main() {
 	_ = httpServer.Shutdown(shutdownCtx)
 	if deviceServer != nil {
 		_ = deviceServer.Shutdown(shutdownCtx)
-		_ = os.Remove(deviceSocket)
+	}
+	if tailscaleServer != nil {
+		_ = tailscaleServer.Shutdown(shutdownCtx)
 	}
 }
 
-// listenDeviceSocket prepares the Unix socket directory (0770), removes any
-// stale socket file from a previous run, serves the device handler, and ensures
-// socket file permissions (0660) allow communication within group sidey.
-func listenDeviceSocket(socketPath string, server *api.Server) (*http.Server, error) {
-	if socketPath == "" {
-		return nil, nil
-	}
+func listenUnixHTTP(socketPath string, handler http.Handler, dirMode, socketMode os.FileMode) (*http.Server, error) {
 	dir := filepath.Dir(socketPath)
-	if err := os.MkdirAll(dir, 0o770); err != nil {
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, fmt.Errorf("creating socket directory %s: %w", dir, err)
 	}
-	_ = os.Chmod(dir, 0o770)
-	_ = os.Remove(socketPath)
+	if dirMode == 0o700 {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("private socket directory %s must only be accessible to its owner", dir)
+		}
+	}
+	if info, err := os.Lstat(socketPath); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("socket path %s is occupied by a non-socket", socketPath)
+		}
+		if err := os.Remove(socketPath); err != nil {
+			return nil, fmt.Errorf("removing stale socket %s: %w", socketPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("listening on unix socket %s: %w", socketPath, err)
 	}
-	_ = os.Chmod(socketPath, 0o660)
-	deviceServer := &http.Server{
-		Handler:           server.DeviceHandler(),
+	if err := os.Chmod(socketPath, socketMode); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("setting socket permissions %s: %w", socketPath, err)
+	}
+	httpServer := &http.Server{
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Minute,
 		WriteTimeout:      30 * time.Minute,
@@ -290,11 +325,11 @@ func listenDeviceSocket(socketPath string, server *api.Server) (*http.Server, er
 		MaxHeaderBytes:    1 << 20,
 	}
 	go func() {
-		if err := deviceServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Default().Error("device socket server failed", "error", err)
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Default().Error("Unix socket server failed", "path", socketPath, "error", err)
 		}
 	}()
-	return deviceServer, nil
+	return httpServer, nil
 }
 
 func envInt(name string, fallback int) int {

@@ -74,6 +74,11 @@ services:
       # a filesystem-permission-protected Unix socket in /run/sidey instead of
       # bearer keys. /run/sidey is 0770 (root:sidey, GID 10001) on host and container.
       SIDEY_DEVICE_SOCKET: /run/sidey/device.sock
+      SIDEY_TVOS_PAIRING_SOCKET: /run/sidey/tvos-pairing.sock
+      # Optional: directory holding backup-sidey.sh output (one
+      # timestamped dir per backup). When set, Service status reports
+      # backup freshness and flags backups older than 7 days.
+      SIDEY_BACKUP_DIR: ${SIDEY_BACKUP_DIR:-}
     volumes:
       - sidey-artifacts:/var/lib/sidey/artifacts
       - sidey-signing-state:/var/lib/sidey/signing-worker
