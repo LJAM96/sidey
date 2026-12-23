@@ -15,7 +15,7 @@ to, so every row in a snapshot has its file.
 
 ## Turn on daily backups
 
-1. On another machine run `age-keygen -o sidey-backup-identity.txt` and keep
+1. On another machine run `age-keygen -pq=false -o sidey-backup-identity.txt` (drop `-pq=false` on age older than 1.3; Ubuntu 24.04 cannot encrypt to the newer post-quantum keys) and keep
    that file there. It is the only way to open a backup.
 2. On the Sidey host install `age`, copy `backup.env.example` to
    `/etc/sidey/backup.env` and set the public key.

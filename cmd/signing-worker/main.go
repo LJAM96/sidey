@@ -461,6 +461,10 @@ func dispatchJob(cfg config, agentKey, jobID, jobType string, deviceID *string, 
 		return
 	}
 	defer os.RemoveAll(cfg.promptDir)
+	// Every job type can wait minutes for a verification code, longer than the
+	// job lease. Without renewal the job is handed out again mid-prompt and
+	// Apple sends the user another code.
+	defer keepLease(cfg, agentKey, jobID, leaseRenewal)()
 	switch jobType {
 	case "sign":
 		runSignJob(cfg, agentKey, jobID, deviceID, rawParams)
@@ -471,6 +475,32 @@ func dispatchJob(cfg config, agentKey, jobID, jobType string, deviceID *string, 
 	default:
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other",
 			"signing worker does not handle job type "+jobType, nil)
+	}
+}
+
+const leaseRenewal = heartbeatSeconds * time.Second
+
+// keepLease renews a job's lease until the returned function is called.
+func keepLease(cfg config, agentKey, jobID string, every time.Duration) (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				postJobStatus(cfg, agentKey, jobID, "in_progress", nil, "", "", nil)
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
 	}
 }
 
@@ -524,23 +554,6 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 		machineName = defaultMachineName
 	}
 
-	stopHeartbeat := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		t := time.NewTicker(heartbeatSeconds * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				postJobStatus(cfg, agentKey, jobID, "in_progress", nil, "", "", nil)
-			case <-stopHeartbeat:
-				return
-			}
-		}
-	}()
-
 	workDir, err := os.MkdirTemp("", "sign-*")
 	if err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", err.Error(), nil)
@@ -555,8 +568,6 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 	sourceIPA := filepath.Join(workDir, "source.ipa")
 	if err := downloadArtifact(cfg, agentKey, params.ArtifactID, sourceIPA); err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", "artifact download failed: "+err.Error(), nil)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 	progress = 15
@@ -565,14 +576,10 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 	// 2. Decrypt isideload state into the memory-backed runtime dir.
 	if err := os.MkdirAll(cfg.stateRuntime, 0o700); err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", err.Error(), nil)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 	if err := decryptState(cfg.agentStateDir, cfg.stateRuntime); err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "certificate", "state decrypt failed: "+err.Error(), nil)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 
@@ -583,8 +590,6 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "auth",
 			"no Apple account selected: job names an unknown account, or several are configured and none was requested", nil)
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 	signCfg.appleID = appleID
@@ -609,8 +614,6 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
 		// State may have been updated (anisette) even on failure.
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 	appleGate.noteRun(true, false)
@@ -621,16 +624,12 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 	if deviceID == nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", "sign job has no device_id", nil)
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 	signedID, err := uploadSignedIPA(signCfg, agentKey, jobID, params, *deviceID, signResult, signedIPA)
 	if err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", "signed ipa upload failed: "+err.Error(), nil)
 		encryptState(cfg.stateRuntime, cfg.agentStateDir)
-		close(stopHeartbeat)
-		wg.Wait()
 		return
 	}
 
@@ -654,8 +653,6 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 		"app_id_available_quantity": signResult.AppIDAvailableQuantity,
 	}
 	postJobStatus(cfg, agentKey, jobID, "completed", nil, "", "", result)
-	close(stopHeartbeat)
-	wg.Wait()
 	log.Printf("job %s: signed %s (sha256 %s, cert %s)", jobID, params.ArtifactID, signResult.SignedIPASha256, signResult.CertSerial)
 }
 

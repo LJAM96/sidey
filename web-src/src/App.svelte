@@ -11,7 +11,17 @@
   import UpdateControls from "./components/UpdateControls.svelte";
   import ServiceStatus from "./components/ServiceStatus.svelte";
   import type { AppleAccount } from "./lib/accounts";
-  import { apiFetch, fetchStatus, fetchTable, signIn, triggerRefresh } from "./lib/api";
+  import {
+    apiFetch,
+    autoSignIn,
+    fetchStatus,
+    fetchTable,
+    rememberSignedOut,
+    signIn,
+    signInWithTailscale,
+    tailscaleAvailable,
+    triggerRefresh,
+  } from "./lib/api";
   import { summarizeHealth, worstOf, type OnboardingStep } from "./lib/health";
   import type {
     DeviceRow,
@@ -41,6 +51,7 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let apiKey = $state("");
+  let tailscale = $state(false);
 
   let devices = $state<DeviceRow[]>([]);
   let refreshRows = $state<RefreshEntry[]>([]);
@@ -66,7 +77,7 @@
       .sort()[0] ?? null,
   );
 
-  async function load() {
+  async function load(retry = true): Promise<void> {
     try {
       const [devs, refs, jobRows, accts, st] = await Promise.all([
         fetchTable<DeviceRow>("/api/v1/dashboard/devices"),
@@ -85,6 +96,9 @@
       error = null;
     } catch (e) {
       if (e instanceof Error && e.message === "unauthorized") {
+        // Sessions last 8 hours; over Tailscale renew without asking.
+        if (retry && !unauthorized && (await autoSignIn())) return await load(false);
+        tailscale = await tailscaleAvailable();
         unauthorized = true;
       } else {
         error = e instanceof Error ? e.message : String(e);
@@ -94,9 +108,10 @@
     }
   }
 
-  async function doSignIn() {
+  async function doSignIn(method: () => Promise<void>) {
     try {
-      await signIn(apiKey);
+      await method();
+      rememberSignedOut(false);
       apiKey = "";
       await load();
     } catch (e) {
@@ -146,6 +161,8 @@
   // Keep the legacy sign-out/session endpoints reachable from settings.
   async function signOut() {
     await apiFetch("/api/v1/dashboard/session", { method: "DELETE" });
+    rememberSignedOut(true);
+    tailscale = await tailscaleAvailable();
     unauthorized = true;
   }
 </script>
@@ -163,11 +180,16 @@
   {#if unauthorized}
     <section class="card">
       <h2>Sign in</h2>
-      <p class="muted">Enter the admin API key to create a dashboard session.</p>
+      {#if tailscale}
+        <button class="btn-primary" onclick={() => void doSignIn(signInWithTailscale)}>Continue with Tailscale</button>
+        <p class="muted">Or use the administrator key.</p>
+      {:else}
+        <p class="muted">Open Sidey through its Tailscale address to sign in automatically, or enter the administrator key.</p>
+      {/if}
       <form
         onsubmit={(e) => {
           e.preventDefault();
-          void doSignIn();
+          void doSignIn(() => signIn(apiKey));
         }}
       >
         <input type="password" bind:value={apiKey} placeholder="Admin API key" aria-label="Admin API key" />

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConfiguredProvidersPreserveOrder(t *testing.T) {
@@ -58,5 +62,32 @@ func TestRedactFailureDropsPersonalData(t *testing.T) {
 		if !strings.Contains(got, keep) {
 			t.Errorf("dropped %q from %q", keep, got)
 		}
+	}
+}
+
+// A sign-in can outlast the job lease while the user finds their code.
+func TestLeaseIsRenewedWhileWaiting(t *testing.T) {
+	renewed := make(chan string, 100)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		renewed <- r.URL.Path + " " + string(body)
+	}))
+	defer server.Close()
+	stop := keepLease(config{controlPlane: server.URL}, "key", "job-1", 10*time.Millisecond)
+	select {
+	case got := <-renewed:
+		if got != `/api/v1/jobs/job-1/status {"state":"in_progress"}` {
+			t.Fatalf("unexpected renewal %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease was never renewed")
+	}
+	stop()
+	for len(renewed) > 0 {
+		<-renewed
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(renewed) != 0 {
+		t.Fatal("lease renewed after the job finished")
 	}
 }
