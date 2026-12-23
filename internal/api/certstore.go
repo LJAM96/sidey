@@ -83,8 +83,8 @@ func (s *Server) handleAppleCertificateDownload(w http.ResponseWriter, r *http.R
 // awaitExportP12 ensures a single export_p12 job exists for the account
 // (idempotent via idempotency_key) and polls it to completion, returning the
 // decoded PKCS#12 archive, certificate serial, and the p12 password (the
-// certificate's machine_id). A failed/dead job is purged and recreated once so
-// a transient failure can be retried by the caller.
+// certificate's machine_id). A job that failed for an earlier request is
+// replaced, so the caller can retry; a failure of this one is returned.
 func (s *Server) awaitExportP12(ctx context.Context, appleID string) ([]byte, string, string, error) {
 	key := "export_p12:" + appleID
 	params := json.RawMessage(
@@ -105,11 +105,16 @@ func (s *Server) awaitExportP12(ctx context.Context, appleID string) ([]byte, st
 		}, nil
 	}
 
+	// Clear a failure left by an earlier request, but never retry this one:
+	// each attempt can make Apple send the user another verification code.
+	if _, err := s.pool.Exec(ctx, `DELETE FROM jobs WHERE idempotency_key = $1 AND state IN ($2, $3)`,
+		key, jobs.StateFailed, jobs.StateDead); err != nil {
+		return nil, "", "", fmt.Errorf("enqueuing certificate export failed: %w", err)
+	}
 	snap, err := create()
 	if err != nil {
 		return nil, "", "", err
 	}
-	retried := false
 	for {
 		if snap.State == jobs.StateCompleted && len(snap.Result) > 0 {
 			var res exportP12Result
@@ -122,21 +127,11 @@ func (s *Server) awaitExportP12(ctx context.Context, appleID string) ([]byte, st
 		}
 		switch snap.State {
 		case jobs.StateFailed, jobs.StateDead:
-			if retried {
-				detail := snap.ErrDet
-				if detail == "" {
-					detail = snap.ErrCat
-				}
-				return nil, "", "", fmt.Errorf("certificate export failed: %s", detail)
+			detail := snap.ErrDet
+			if detail == "" {
+				detail = snap.ErrCat
 			}
-			// Purge the poisoned idempotency key and recreate once.
-			_, _ = s.pool.Exec(ctx, `DELETE FROM jobs WHERE idempotency_key = $1`, key)
-			retried = true
-			snap, err = create()
-			if err != nil {
-				return nil, "", "", err
-			}
-			continue
+			return nil, "", "", fmt.Errorf("certificate export failed: %s", detail)
 		case jobs.StatePending, jobs.StateClaimed, jobs.StateInProgress:
 			// still cooking
 		default:

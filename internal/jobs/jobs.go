@@ -207,6 +207,18 @@ func scanJob(row pgx.Row) (*Job, error) {
 	return j, nil
 }
 
+// ReleaseFinished frees an idempotency key held by a finished job, so the same
+// request can run again. The old job keeps its history under a retired key. A
+// job that is still queued or running keeps the key, so repeated clicks still
+// share one job.
+func (s *Service) ReleaseFinished(ctx context.Context, key string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE jobs SET idempotency_key = idempotency_key || ':' || id::text
+		WHERE idempotency_key = $1 AND state IN ($2, $3, $4)`,
+		key, StateCompleted, StateFailed, StateDead)
+	return err
+}
+
 // Create inserts a job idempotently: a repeated idempotency_key returns the
 // existing job instead of inserting a duplicate.
 func (s *Service) Create(ctx context.Context, actor string, req CreateRequest) (*Job, error) {

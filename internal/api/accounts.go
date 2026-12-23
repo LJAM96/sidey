@@ -54,9 +54,13 @@ func (s *Server) handleManageAppIDs(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "parameter encoding failed")
 		return
 	}
-	key := "appids:" + req.Action
+	key := "appids:" + req.Action + ":" + req.AppleID
 	if req.Action == "delete" {
 		key += ":" + strings.Join(req.AppIDs, "+")
+	}
+	if err := s.jobs.ReleaseFinished(r.Context(), key); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "failed to create appids job")
+		return
 	}
 	job, err := s.jobs.Create(r.Context(), "admin", jobs.CreateRequest{
 		JobType:        jobs.JobTypeAppIDs,
