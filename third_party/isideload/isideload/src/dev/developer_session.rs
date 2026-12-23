@@ -1,16 +1,16 @@
-use std::sync::Arc;
-
 use plist::Dictionary;
 use plist_macro::{plist, plist_to_xml_string};
 use reqwest::header::{HeaderMap, HeaderValue};
 use rootcause::prelude::*;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::{
     SideloadError,
-    anisette::AnisetteDataGenerator,
+    anisette::{AnisetteDataGenerator, AnisetteProvider},
     auth::{
         apple_account::{AppToken, AppleAccount},
         grandslam::GrandSlam,
@@ -101,7 +101,7 @@ impl DeveloperSession {
             "userLocale": ["en_US"],
         });
 
-        let body = base.into_iter().chain(body.into_iter()).collect();
+        let body = base.into_iter().chain(body).collect();
 
         let text = self
             .client
@@ -184,5 +184,9 @@ impl DeveloperSession {
         }
 
         Ok(dict)
+    }
+
+    pub fn get_anisette_provider(&self) -> Arc<RwLock<dyn AnisetteProvider + Send + Sync>> {
+        self.anisette_generator.get_provider()
     }
 }

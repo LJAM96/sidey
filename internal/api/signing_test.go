@@ -592,6 +592,32 @@ func TestSignedUploadBindingEnforced(t *testing.T) {
 	}
 }
 
+// TestAgentNameGrantsNoAuthority: the name is chosen by the enrolling client,
+// so calling yourself "signing-worker" must not yield signing jobs.
+func TestAgentNameGrantsNoAuthority(t *testing.T) {
+	truncate(t)
+	agentID, key := enrolAgent(t, "signing-worker")
+	deviceID := reportDevice(t, key, "00008120-0000000000000998")
+	sourceID, _ := newApprovedArtifactWithBundle(t, "com.example.escalate")
+	res, body := doJSON(t, "POST", "/api/v1/sign-jobs", adminKey, map[string]any{
+		"artifact_id": sourceID.String(), "device_id": deviceID.String(),
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create sign job: %d %v", res.StatusCode, body)
+	}
+	_, body = doJSON(t, "POST", "/api/v1/jobs/claim", key, map[string]any{"limit": 5, "job_types": []string{"sign"}})
+	if jobs, _ := body["jobs"].([]any); len(jobs) != 0 {
+		t.Fatal("a device agent named signing-worker claimed a sign job")
+	}
+	var role string
+	if err := pool.QueryRow(t.Context(), `SELECT role FROM agents WHERE id = $1`, agentID).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if role == "signing_worker" {
+		t.Fatal("agent name changed the agent's role")
+	}
+}
+
 // TestSignedArtifactIndependentInspection verifies that the control plane
 // inspects the actual signed IPA and rejects expired profiles, missing
 // provisioned devices, or unsigned archives.

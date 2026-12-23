@@ -6,10 +6,10 @@ use crate::dev::{
 use plist::{Data, Date};
 use plist_macro::plist;
 use rootcause::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DevelopmentCertificate {
     pub name: Option<String>,
@@ -25,7 +25,7 @@ pub struct DevelopmentCertificate {
     pub expiration_date: Option<Date>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CertificateType {
     pub certificate_type_display_id: Option<String>,
@@ -39,7 +39,7 @@ pub struct CertificateType {
     pub max_active_certs: Option<i64>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CertRequest {
     pub cert_request_id: String,
@@ -71,7 +71,8 @@ impl std::fmt::Debug for DevelopmentCertificate {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(feature = "wasm", async_trait::async_trait(?Send))]
+#[cfg_attr(not(feature = "wasm"), async_trait::async_trait)]
 pub trait CertificatesApi {
     fn developer_session(&mut self) -> &mut DeveloperSession;
 
@@ -114,8 +115,8 @@ pub trait CertificatesApi {
                     if let Some(platform) = &cert_type.platform {
                         platform.to_lowercase() == "ios"
                     } else {
-                        // I don't know how consistently these field is populated because apple apis are stupid, and I don't want to break things so just assume
-                        true
+                        // an "Apple Development" certificate
+                        false
                     }
                 } else {
                     true

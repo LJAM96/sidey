@@ -43,7 +43,7 @@ if [ -r /usr/local/sbin/sidey-creds.sh ]; then
     source /usr/local/sbin/sidey-creds.sh
 elif sudo -n true 2>/dev/null && sudo test -r /usr/local/sbin/sidey-creds.sh 2>/dev/null; then
     # creds are root-only (0600); read them through sudo into this shell
-    # shellcheck disable=SC1091
+    # shellcheck disable=SC1090
     source <(sudo cat /usr/local/sbin/sidey-creds.sh)
 fi
 : "${SIDEY_APPLE_ID:?set SIDEY_APPLE_ID (or sidey-creds.sh)}"
@@ -127,7 +127,7 @@ record_key_value() {
 # usbmuxd reachable: any device listed via /var/run/usbmuxd?
 usbmuxd_available() {
   [ -S /var/run/usbmuxd ] || return 1
-  { idevice_id -l 2>/dev/null || sudo -n idevice_id -l 2>/dev/null; } | grep -q .
+  [ -n "$(idevice_id -l 2>/dev/null || sudo -n idevice_id -l 2>/dev/null)" ]
 }
 
 # Extract the JSON result line from a sign-only/wireless log (which also
@@ -221,7 +221,7 @@ fi
 
 # 3. Install and verify.
 if [ "$MODE" = "rsd" ]; then
-  # Wireless path: sign + install over the RSD tunnel in one step.
+  # Wireless path: install the signed IPA over the RSD tunnel.
   if [ -z "$RSD_ADDR" ]; then
     ENDPOINT="$(sudo -n cat /run/sidey/rsd-endpoint 2>/dev/null || cat /run/sidey/rsd-endpoint 2>/dev/null || true)"
     read -r RSD_ADDR RSD_PORT <<< "$ENDPOINT" || true
@@ -229,14 +229,8 @@ if [ "$MODE" = "rsd" ]; then
   : "${RSD_ADDR:?rsd mode needs SIDEY_RSD_ADDR or a live /run/sidey/rsd-endpoint}"
   : "${RSD_PORT:?rsd mode needs SIDEY_RSD_PORT or a live /run/sidey/rsd-endpoint}"
   RSD_LOG="$OUT_DIR/step-rsd-install.log"
-  if sudo env SIDEY_APPLE_MAIN_PASSWORD="$SIDEY_APPLE_MAIN_PASSWORD" \
-        SIDEY_ISIDELOAD_STATE="${SIDEY_ISIDELOAD_STATE:-/var/lib/sidey/isideload}" \
-        ANISETTE_URL="${ANISETTE_URL:-http://127.0.0.1:6970}" \
-        DEVICE_UDID="$DEVICE_UDID" DEVICE_NAME="$DEVICE_NAME" \
-        DEVICE_TYPE="${DEVICE_TYPE:-ios}" \
-        RSD_ADDR="$RSD_ADDR" RSD_PORT="$RSD_PORT" \
-      "$WIRELESS_BIN" "$SIDEY_APPLE_ID" \
-      "$ORIGINAL_IPA" > "$RSD_LOG" 2>&1; then
+  if DEVICE_UDID="$DEVICE_UDID" RSD_ADDR="$RSD_ADDR" RSD_PORT="$RSD_PORT" \
+      "$WIRELESS_BIN" install "$OUT_DIR/test-v1.ipa" > "$RSD_LOG" 2>&1; then
     step "rsd-install.exit" 0
     if command -v jq >/dev/null 2>&1; then
       step "rsd-install.profile_expiry" "$(json_value "$RSD_LOG" .profile_expiry_at)"
@@ -279,19 +273,19 @@ with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED
         zout.writestr(item, data)
 EOF
 step "upgrade.ipa.v2" "$UP2"
+step "sign.v2.start" "$(date -u +%FT%TZ)"
+SIGN2_LOG="$OUT_DIR/step-sign-v2.log"
+if "$SIGN_SCRIPT" "$UP2" "$OUT_DIR/test-v2-signed.ipa" > "$SIGN2_LOG" 2>&1; then
+  step "sign.v2.exit" 0
+else
+  step "sign.v2.exit" 1
+  echo "signing v2 failed - see $SIGN2_LOG" >&2
+  exit 1
+fi
 if [ "$MODE" = "rsd" ]; then
-  # The wireless binary re-signs + re-installs over the tunnel, which proves
-  # the upgrade path (new build number on the same device) with real MDM-free
-  # RemotePairing transport.
   RSD2_LOG="$OUT_DIR/step-rsd-upgrade.log"
-  if sudo env SIDEY_APPLE_MAIN_PASSWORD="$SIDEY_APPLE_MAIN_PASSWORD" \
-        SIDEY_ISIDELOAD_STATE="${SIDEY_ISIDELOAD_STATE:-/var/lib/sidey/isideload}" \
-        ANISETTE_URL="${ANISETTE_URL:-http://127.0.0.1:6970}" \
-        DEVICE_UDID="$DEVICE_UDID" DEVICE_NAME="$DEVICE_NAME" \
-        DEVICE_TYPE="${DEVICE_TYPE:-ios}" \
-        RSD_ADDR="$RSD_ADDR" RSD_PORT="$RSD_PORT" \
-      "$WIRELESS_BIN" "$SIDEY_APPLE_ID" \
-      "$UP2" > "$RSD2_LOG" 2>&1; then
+  if DEVICE_UDID="$DEVICE_UDID" RSD_ADDR="$RSD_ADDR" RSD_PORT="$RSD_PORT" \
+      "$WIRELESS_BIN" install "$OUT_DIR/test-v2-signed.ipa" > "$RSD2_LOG" 2>&1; then
     step "rsd-upgrade.exit" 0
     if command -v jq >/dev/null 2>&1; then
       step "rsd-upgrade.profile_expiry" "$(json_value "$RSD2_LOG" .profile_expiry_at)"
@@ -303,10 +297,6 @@ if [ "$MODE" = "rsd" ]; then
     exit 1
   fi
 else
-  step "sign.v2.start" "$(date -u +%FT%TZ)"
-  SIGN2_LOG="$OUT_DIR/step-sign-v2.log"
-  "$SIGN_SCRIPT" "$UP2" "$OUT_DIR/test-v2-signed.ipa" > "$SIGN2_LOG" 2>&1 \
-    && step "sign.v2.exit" 0 || { step "sign.v2.exit" 1; echo "signing v2 failed - see $SIGN2_LOG" >&2; exit 1; }
   run_step "upgrade-v2" "$SPIKE_BIN" --udid "$DEVICE_UDID" upgrade --ipa "$OUT_DIR/test-v2-signed.ipa"
 fi
 spike_step "verify-v2" "$SPIKE_BIN" --udid "$DEVICE_UDID" verify --bundle-id "$BUNDLE_ID"

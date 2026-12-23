@@ -20,8 +20,7 @@
 //! "app_ids":[...], "max_quantity":N, "available_quantity":N} or
 //! {"status":"error", "category":..., "error":...} with exit code 1.
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
-    auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    auth::sidey_prompt::{classify, sign_in},
     dev::{
         app_ids::AppIdsApi,
         developer_session::DeveloperSession,
@@ -53,12 +52,11 @@ fn fail(category: &str, message: &str) -> ! {
     std::process::exit(1);
 }
 
-fn get_2fa_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
-    isideload::auth::sidey_prompt::request_code(params)
-}
-
 #[tokio::main]
 async fn main() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
     isideload::init().expect("Failed to initialize error reporting");
     let subscriber = tracing_subscriber::FmtSubscriber::builder()
         .with_max_level(tracing::Level::INFO)
@@ -89,31 +87,35 @@ async fn main() {
         Ok(other) => fail("other", &format!("unknown DEVICE_TYPE {other:?} (ios|tvos|watchos)")),
     };
 
-    let get_2fa_code = |params: TwoFactorCallbackParams| get_2fa_code(&params);
-
-    let account = AppleAccount::builder(&apple_id)
-        .anisette_provider(
-            RemoteV3AnisetteProvider::default()
-                .unwrap()
-                .set_url(&env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()))
-                .set_serial_number("2".to_string())
-                .set_storage(Box::new(FsStorage::new(storage_dir()))),
-        )
-        .login(&apple_password, Box::new(get_2fa_code))
-        .await;
+    let account = sign_in(
+        &apple_id,
+        &apple_password,
+        &env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()),
+        Box::new(FsStorage::new(storage_dir())),
+    )
+    .await;
     let mut account = match account {
         Ok(a) => a,
-        Err(e) => fail("auth", &format!("{e:?}")),
+        Err(e) => {
+            let (category, message) = classify(&e);
+            fail(&category, &message);
+        }
     };
 
     let mut dev_session = match DeveloperSession::from_account(&mut account).await {
         Ok(d) => d,
-        Err(e) => fail("auth", &format!("{e:?}")),
+        Err(e) => {
+            let (category, message) = classify(&e);
+            fail(&category, &message);
+        }
     };
 
     let teams = match dev_session.list_teams().await {
         Ok(t) => t,
-        Err(e) => fail("other", &format!("{e:?}")),
+        Err(e) => {
+            let (category, message) = classify(&e);
+            fail(&category, &message);
+        }
     };
     let team = match teams.first() {
         Some(t) => t.clone(),
@@ -122,7 +124,10 @@ async fn main() {
 
     let list = match dev_session.list_app_ids(&team, device_type.clone()).await {
         Ok(l) => l,
-        Err(e) => fail("other", &format!("{e:?}")),
+        Err(e) => {
+            let (category, message) = classify(&e);
+            fail(&category, &message);
+        }
     };
 
     let deleted: Vec<String> = if command == "delete" {

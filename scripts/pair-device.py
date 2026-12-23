@@ -240,8 +240,9 @@ async def pair_device(report, browser=None):
     set_pairing_marker(True)
     control_tunnel("stop")
     try:
-        await _pair_device(udid, address, port, report, browser)
+        verified = await _pair_device(udid, address, port, report, browser)
         print("Sidey pairing: USB flow finished", file=sys.stderr, flush=True)
+        return verified
     finally:
         # Remove the marker before starting the tunnel: the unit refuses to
         # start while it exists.
@@ -355,6 +356,20 @@ async def _pair_device(udid, address, port, report, browser):
         if staged_lockdown.is_file():
             staged_lockdown.chmod(0o600)
             os.replace(staged_lockdown, lockdown_destination)
+        return verified_port is not None or core_error is None
+
+
+def completion_message(verified):
+    """Say what was proven: trust is saved, but wireless may still not work."""
+    if not verified:
+        return (
+            "The iPhone is trusted, but Sidey could not reach it wirelessly, so apps cannot be renewed yet. "
+            "Keep the iPhone unlocked, check that it is on the same private network as the Sidey host "
+            "and that its address is set correctly, then watch for the device to appear online."
+        )
+    if TUNNEL_SERVICE:
+        return "Pairing complete. The wireless tunnel is starting; the device will appear online shortly."
+    return "Pairing complete. Start the wireless tunnel to bring the device online."
 
 
 async def relay_session():
@@ -378,10 +393,7 @@ async def relay_session():
         if receiving.done():
             receiving.result()
         if pairing.done():
-            pairing.result()
-            message = "Pairing complete. The wireless tunnel is starting; the device will appear online shortly."
-            if not TUNNEL_SERVICE:
-                message = "Pairing complete. Start the wireless tunnel to bring the device online."
+            message = completion_message(pairing.result())
             print("Sidey pairing relay: sending success frame", file=sys.stderr, flush=True)
             await browser.send(b"F", data=message.encode())
     except asyncio.IncompleteReadError:
@@ -412,17 +424,14 @@ async def native_session():
         print(message, flush=True)
 
     try:
-        await asyncio.wait_for(pair_device(report), timeout=165)
+        verified = await asyncio.wait_for(pair_device(report), timeout=165)
     except PairingError as exc:
         sys.exit(str(exc))
     except SessionActiveError:
         sys.exit("Another app or an earlier attempt still holds the iPhone's lockdown session. Unplug and reconnect the iPhone, close Finder/iTunes/Xcode and other pairing apps, wait a minute, and retry.")
     except Exception as exc:
         sys.exit(f"Pairing failed ({type(exc).__name__}). Check USB, unlock the iPhone, and check its private network.")
-    if TUNNEL_SERVICE:
-        print("Paired. The wireless tunnel is starting.")
-    else:
-        print("Paired. Start the wireless tunnel to bring the device online.")
+    print(completion_message(verified))
 
 
 if __name__ == "__main__":

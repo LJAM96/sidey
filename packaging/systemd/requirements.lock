@@ -32,9 +32,9 @@ apple-compress==0.2.3 ; sys_platform == 'darwin' \
     --hash=sha256:a1c855cec8bd73210ae9522c53a841ca515ded2f0c9d5b4e728d0d93fee46a29 \
     --hash=sha256:b4eb22fb45e2e781bb44dc76b94dea7f616f3583fcbb4737ecc53e2a46ab7434
     # via pyimg4
-apple-symbols==0.0.5 \
-    --hash=sha256:0e20c181de82bc80d6cc712a1138475f9454087b63ecc1cb731fe303dd9b16b0 \
-    --hash=sha256:2cb80022e7e296b48252560925216334dc3b19f3909698cbd053ffd6a2e85801
+apple-symbols==0.0.7 \
+    --hash=sha256:a97cf58173a1c891dc1a3411e8c6697bcb51132377803e21b164819350fe2c58 \
+    --hash=sha256:d9f42286f9fc2a2868fc10b41feb24ce81f4e5915b46a7ad0a2702c3f06c99b5
     # via
     #   pycrashreport
     #   pymobiledevice3
@@ -621,9 +621,9 @@ defusedxml==0.7.1 \
     --hash=sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69 \
     --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
     # via pymobiledevice3
-developer-disk-image==0.3.1 \
-    --hash=sha256:9cca278b27453df8e69e9a4bf1d05564e77daf13830dad77e168cf76b5f248a1 \
-    --hash=sha256:fad05609d27fa918950732b495a3d54c49a3c3fd1485d0f368658f29754867b3
+developer-disk-image==0.4.0 \
+    --hash=sha256:1f64a01937b36fd3246c68aff71b3fa74829a43768f4b30a1ff906ef0660d18f \
+    --hash=sha256:7f6b7b757dc0137c6e424854b0163ac3a2b27cdddc312d097d827ede77230314
     # via pymobiledevice3
 enum-compat==0.0.3 \
     --hash=sha256:3677daabed56a6f724451d585662253d8fb4e5569845aafa8bb0da36b1a8751e \
@@ -661,9 +661,9 @@ ioregistry==0.0.7 ; sys_platform == 'darwin' \
     --hash=sha256:62af741e5fa5899df3f7acd6a3df5caa023070593766f1e11f14e564cf3ef7a1 \
     --hash=sha256:d5f0f70c01c4b4fa929ed830812a1dd65805895119f7752156222ace9d058c05
     # via pymobiledevice3
-ipsw-parser==1.9.2 \
-    --hash=sha256:b9b6bcaab2b49691f6ff90aa6703a4e2be7e8ff8f85534e7ba65bb8565dd0db9 \
-    --hash=sha256:f010d381433a706b23407d38762b4c96524a9de9332cab67c7874eb17a9cf445
+ipsw-parser==1.14.0 \
+    --hash=sha256:821a789a4fb6f70c4e826c0978269f1f265e11b181eb08306e9630c245308c07 \
+    --hash=sha256:a57ad652d65692927c41f5f890b984b4ac81e119b9969e1aeafd777f96bc4a64
     # via pymobiledevice3
 ipython==9.19.1 \
     --hash=sha256:06158707d8bb83f0bb0f03cc358de185dcf2fe99187bbce03e9971c22616a7c5 \
@@ -673,6 +673,9 @@ ipython-pygments-lexers==1.1.1 \
     --hash=sha256:09c0138009e56b6854f9535736f4171d855c8c08a563a0dcd8022f78355c7e81 \
     --hash=sha256:a9462224a505ade19a605f71f8fa63c2048833ce50abc86768a0d81d876dc81c
     # via ipython
+itanium-demangler==1.1 ; sys_platform != 'darwin' \
+    --hash=sha256:5bc2ba4d2f2e3e3b8aa201e4384433fd09a57f512a7717ca3849f93ee34f8189
+    # via apple-symbols
 jedi==0.20.1 \
     --hash=sha256:0fb16d86c4a4c73c37ba518c77419975e30fcc620658a8d14fbb5720cdd34142 \
     --hash=sha256:2f71208c3f9c1bca057c0e90d3f272aba44ace88fc4067d7587e9e069331b7e5
@@ -952,9 +955,9 @@ pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementati
     --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e \
     --hash=sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6
     # via cffi
-pycrashreport==2.10.0 \
-    --hash=sha256:4b1f48a8ffe6da7f44bdf4b9d02a7ccce7cbfdfe19aed06ee33c7b69e2422325 \
-    --hash=sha256:a77660b6c6e722142d8e91b87c0802c43031730d04057b23d0f77aece3623ff4
+pycrashreport==2.14.0 \
+    --hash=sha256:2fab9404e478886a36c1408450cc3b7dce6f3509fc0bb5902d64972f4c46d313 \
+    --hash=sha256:9516cd6c9ced5363e8d7ce78bc18840c468525f897a71eee22951c9f36b302af
     # via pymobiledevice3
 pycryptodome==4.6.0 \
     --hash=sha256:0500c66f8cc33db5450f24aedd10a6e430e4d83c377dbd8ca0e845ae27b4312f \
@@ -988,7 +991,9 @@ pycryptodome==4.6.0 \
     --hash=sha256:e7260483b9abf2c4e406ba4f162fe2898e4964c9a05081dee782f5b070464b54 \
     --hash=sha256:edec62ec86ad8d726b47147632bf3a04b148a53c62483bf79efe00011686e6d2 \
     --hash=sha256:fb5fa3041d9f1c92897e0c467e453217be3399f01fa9fb7a4d8aad1209d2da99
-    # via pyimg4
+    # via
+    #   ipsw-parser
+    #   pyimg4
 pydantic==2.14.4 \
     --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc \
     --hash=sha256:7c19f1d46f8accf55a4617a6116e1ade64840870f397b846a2c53fb9019414ba
@@ -1159,9 +1164,9 @@ pyiosbackup==0.2.4 \
     --hash=sha256:10b4d2a11c9bedc93a5467cad3addbe18bc2dc434156920e7223226ed4d0beb7 \
     --hash=sha256:c71ae67d012c13e01a5139687eb5bfaaa4e7722e6519c3f0a246a87e015f1b9e
     # via pymobiledevice3
-pykdebugparser==1.10.0 \
-    --hash=sha256:2b852c12103b56c851d6a71e96c22dbd3d811a381f0c551a3fa16bede3c697bb \
-    --hash=sha256:d21c95d25e36e53b0a0542233bedfec68adf9e8f170bdf3da992e3837664263e
+pykdebugparser==1.10.2 \
+    --hash=sha256:6cd1a4ae167bc45c2e071df82f2d74fabac1d6861ce3d038815735a13f654f37 \
+    --hash=sha256:cac410953a8b56c9fe04703f1cc9c64da75291102d14be03112b21930e7ec516
     # via pymobiledevice3
 pylzss==0.3.9 \
     --hash=sha256:006a798a975fa5684993aa69fa9d54db898d5646fd7d0d753c68bada649e29c6 \
@@ -1256,9 +1261,9 @@ pylzss==0.3.9 \
     --hash=sha256:f9a7a04c5ff2fa521058f65ddf479ab99d671a19a7c51d2c454e9e006b16b5e5 \
     --hash=sha256:ffe0d86f25f225cc56d6530c2cfb6eab608ca5d917bcc55952c8fefc3334dd6c
     # via pyimg4
-pymobiledevice3==11.66.1 \
-    --hash=sha256:865c5dbfa1c070a596c5047501cd43f4089fcb058581161a2eac7b7ab132223e \
-    --hash=sha256:a761daaccf395653e19479b3e2149f0bd70db3577f524ebac2a4327caa8b28cc
+pymobiledevice3==11.83.0 \
+    --hash=sha256:86b14aa3f411c5f83e7eaf67d3f8b0372846ab27a27f3d91a1cb164262aa79a9 \
+    --hash=sha256:9615ed3e9bcd0e369f4827bff8ee25d1f8f23313ed76e27001798e449783c8bf
     # via -r packaging/systemd/requirements.in
 python-dateutil==4.0.0 \
     --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c \
@@ -1436,6 +1441,7 @@ rich==15.0.0 \
     --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb \
     --hash=sha256:edd07a4824c6b40189fb7ac9bc4c52536e9780fbbfbddf6f1e2502c31b068c36
     # via
+    #   ipsw-parser
     #   pycrashreport
     #   pymobiledevice3
     #   symbolicator-server

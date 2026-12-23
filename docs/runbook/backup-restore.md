@@ -1,16 +1,29 @@
 # Backup & restore runbook
 
-Sidey state lives in three places, all captured by
-`deploy/host/backup-sidey.sh` (age-encrypted, with `SHA256SUMS`):
+`deploy/host/backup-sidey.sh` captures all Sidey state, encrypted with age
+and listed in `SHA256SUMS`:
 
-| Component | Contents | Why it matters |
+| Archive | Contents | Why it matters |
 |---|---|---|
 | `postgres.dump.age` | PostgreSQL dump (`pg_dump -Fc`) | Deployments, installation records, jobs, devices, accounts |
-| `sidey-storage.tar.age` | Artifact storage + signing-worker state | Original IPAs, signed derivatives, cert material |
-| `pairing.tar.age` | Pairing records (`~/.pymobiledevice3` by default) | Device trust; without it every device must re-pair |
+| `sidey-storage.tar.age` | Artifact storage and signing-worker state | Original IPAs, signed derivatives, encrypted certificate material |
+| `signing-key.tar.age` | Key that decrypts the signing-worker state | Without it the certificate material is unusable |
+| `host.tar.age` | Pairing records, `/etc/sidey`, last RemotePairing port | Device trust; without it every device must re-pair |
 
-The backup script refuses to run while the control plane or signing
-worker is running, so the snapshot is quiesced and consistent.
+It runs while Sidey is up. The database is dumped before the files it refers
+to, so every row in a snapshot has its file.
+
+## Turn on daily backups
+
+1. On another machine run `age-keygen -o sidey-backup-identity.txt` and keep
+   that file there. It is the only way to open a backup.
+2. On the Sidey host install `age`, copy `backup.env.example` to
+   `/etc/sidey/backup.env` and set the public key.
+3. `systemctl enable --now sidey-backup.timer`, then
+   `systemctl start sidey-backup` and check that `/var/backups/sidey` has a
+   snapshot.
+4. Copy snapshots off the host. A backup on the same disk does not survive
+   losing the disk.
 
 Set `SIDEY_BACKUP_DIR` on the control plane to the directory holding
 these backup outputs (one timestamped directory per backup). The
@@ -24,7 +37,7 @@ degraded; unset means “not configured” (no freshness signal).
    [docs/installation/private-linux.md](../installation/private-linux.md)
    (do not start the control plane against an empty database yet, or
    start it only to run migrations — the restore below overwrites).
-2. Decrypt the three archives with your age private key and verify
+2. Decrypt the archives with your age private key and verify
    `SHA256SUMS`.
 3. Restore PostgreSQL:
 
@@ -33,7 +46,7 @@ degraded; unset means “not configured” (no freshness signal).
    pg_restore --no-owner --no-privileges -d sidey postgres.dump
    ```
 
-4. Untar storage and pairing records into the paths from the original
+4. Put `apple_credential_key` back in `deploy/secrets`, then untar storage and host records into the paths from the original
    host’s environment (`/var/lib/sidey/...`, pairing home), preserving
    permissions — the device service runs the install wrappers as root
    and reads pairing records from these paths.

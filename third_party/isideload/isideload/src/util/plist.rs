@@ -21,14 +21,13 @@ impl SensitivePlistAttachment {
                     "Failed to parse plist text for sensitive attachment, returning empty plist: {:?}",
                     e
                 );
-                return SensitivePlistAttachment::new(Dictionary::new());
+                SensitivePlistAttachment::new(Dictionary::new())
             }
             Ok(d) => SensitivePlistAttachment::new(d),
         }
     }
 
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // if env variable DEBUG_SENSITIVE is set, print full plist
         if std::env::var("DEBUG_SENSITIVE").is_ok() {
             return writeln!(f, "{}", pretty_print_dictionary(&self.plist));
         }

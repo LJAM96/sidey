@@ -31,15 +31,18 @@
 //! Failure output (exit code 1):
 //!   {"status":"error","category":"auth|certificate|provisioning|entitlement|codesign|network|other","error":"..."}
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
-    auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    auth::sidey_prompt::{classify, sign_in},
     dev::{
         app_ids::AppIdsApi,
         developer_session::DeveloperSession,
         devices::DevicesApi,
         teams::TeamsApi,
     },
-    sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
+    sideload::{
+        SideloaderBuilder, TeamSelection,
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+    },
+    util::callbacks::ExtensionsBehaviorCallbackBox,
     util::fs_storage::FsStorage,
 };
 use std::{
@@ -69,61 +72,6 @@ fn output_json(value: &serde_json::Value) {
 fn fail(category: &str, message: &str) -> ! {
     output_json(&serde_json::json!({"status": "error", "category": category, "error": message}));
     std::process::exit(1);
-}
-
-/// Classify a report chain into a stable failure category so the control
-/// plane can distinguish auth, certificate, provisioning, entitlement and
-/// code signing failures.
-fn classify(error: &rootcause::Report) -> (String, String) {
-    let message = format!("{error:?}").replace('\n', " ");
-
-    if let Some(dev_err) = error
-        .iter_reports()
-        .find_map(|node| node.downcast_current_context::<isideload::SideloadError>())
-    {
-        match dev_err {
-            isideload::SideloadError::DeveloperError(code, _) if *code == 7460 => {
-                return ("certificate".to_string(), message);
-            }
-            isideload::SideloadError::AuthWithMessage(_, _) => {
-                return ("auth".to_string(), message);
-            }
-            isideload::SideloadError::AnisetteNotProvisioned => {
-                return ("network".to_string(), message);
-            }
-            _ => {}
-        }
-    }
-
-    let lower = message.to_lowercase();
-    let category = if lower.contains("failed to retrieve certificate identity")
-        || lower.contains("maximum number of certificates")
-        || lower.contains("certificate") && lower.contains("quota")
-        || lower.contains("csr")
-    {
-        "certificate"
-    } else if lower.contains("sign in") || lower.contains("login") || lower.contains("two factor")
-        || lower.contains("2fa") || lower.contains("verification code")
-    {
-        "auth"
-    } else if lower.contains("provisioning profile") {
-        "provisioning"
-    } else if lower.contains("entitlement") {
-        "entitlement"
-    } else if lower.contains("failed to sign app") || lower.contains("codesign") {
-        "codesign"
-    } else if lower.contains("connect") || lower.contains("timeout") || lower.contains("dns")
-        || lower.contains("connection refused") || lower.contains("tls")
-    {
-        "network"
-    } else {
-        "other"
-    };
-    (category.to_string(), message)
-}
-
-fn get_2fa_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
-    isideload::auth::sidey_prompt::request_code(params)
 }
 
 /// Zip the signed .app bundle into an IPA with the canonical Payload layout.
@@ -198,6 +146,9 @@ fn info_plist_value(bundle_dir: &Path, key: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
     isideload::init().expect("Failed to initialize error reporting");
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
@@ -258,18 +209,13 @@ async fn main() {
         Ok(other) => fail("other", &format!("unknown DEVICE_TYPE {other:?} (ios|tvos|watchos)")),
     };
 
-    let get_2fa_code = |params: TwoFactorCallbackParams| get_2fa_code(&params);
-
-    let account = AppleAccount::builder(&apple_id)
-        .anisette_provider(
-            RemoteV3AnisetteProvider::default()
-                .unwrap()
-                .set_url(&env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()))
-                .set_serial_number("2".to_string())
-                .set_storage(Box::new(FsStorage::new(storage_dir()))),
-        )
-        .login(&apple_password, Box::new(get_2fa_code))
-        .await;
+    let account = sign_in(
+        &apple_id,
+        &apple_password,
+        &env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()),
+        Box::new(FsStorage::new(storage_dir())),
+    )
+    .await;
     let mut account = match account {
         Ok(a) => a,
         Err(e) => {
@@ -309,7 +255,7 @@ async fn main() {
     let team_selection_prompt = |teams: &Vec<isideload::dev::teams::DeveloperTeam>| {
         teams.first().map(|t| t.team_id.clone())
     };
-    let cert_selection_prompt = |certs: &Vec<isideload::dev::certificates::DevelopmentCertificate>| {
+    let cert_selection_prompt = async |certs: Vec<isideload::dev::certificates::DevelopmentCertificate>| {
         eprintln!("Maximum number of certificates reached; refusing to revoke automatically.");
         for (index, cert) in certs.iter().enumerate() {
             eprintln!(
@@ -319,19 +265,29 @@ async fn main() {
                 cert.machine_name.as_deref().unwrap_or("<No Machine Name>"),
             );
         }
-        None
+        Ok(None)
     };
 
-    let mut sideloader = SideloaderBuilder::new(dev_session, apple_id)
+    let mut sideloader = SideloaderBuilder::<_, ExtensionsBehaviorCallbackBox>::new(dev_session, apple_id)
         .team_selection(TeamSelection::PromptOnce(team_selection_prompt))
-        .max_certs_behavior(MaxCertsBehavior::Prompt(Box::new(cert_selection_prompt)))
+        .max_certs_behavior(MaxCertsBehavior::Prompt(cert_selection_prompt))
         .storage(Box::new(FsStorage::new(storage_dir())))
+        // Extensions share the main profile, so an app costs one of the ten
+        // weekly App IDs a free team gets instead of one per extension.
+        .extensions_behavior(ExtensionsBehaviorSelection::Fixed(ExtensionsBehavior::ReuseMain))
         .machine_name(machine_name)
         .device_type(device_type.clone())
         .source_url(source_url)
         .build();
 
-    let signed_app = match sideloader.sign_app(input_ipa.clone(), Some(team.clone()), true).await {
+    let signed_app = match sideloader.sign_app(
+            input_ipa.clone(),
+            Some(team.clone()),
+            true,
+            None::<fn(f32) -> std::future::Ready<()>>,
+            None,
+            Some(&device_udid),
+        ).await {
         Ok(s) => s,
         Err(e) => {
             let (category, message) = classify(&e);

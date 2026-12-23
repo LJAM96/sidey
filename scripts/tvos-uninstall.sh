@@ -25,6 +25,7 @@ RSD_ENDPOINT_FILE="${RSD_ENDPOINT_FILE:-$WORK_DIR/tvs-endpoint}"
 [ -x "$VENV_PY" ] || { echo "pmd3 venv python not found: $VENV_PY" >&2; exit 1; }
 
 # Ensure the tunnel is up and wait for a live RSD listener.
+# shellcheck source=scripts/tvos-lib.sh
 . "$SCRIPT_DIR/tvos-lib.sh"
 tvos_tunnel_ensure
 tvos_tunnel_wait

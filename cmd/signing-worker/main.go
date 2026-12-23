@@ -97,15 +97,15 @@ func main() {
 		applePassword: os.Getenv("SIDEY_APPLE_MAIN_PASSWORD"),
 		enrolToken:    os.Getenv("SIDEY_ENROLMENT_TOKEN"),
 		promptDir:     envOr("SIDEY_SIGNING_PROMPT_DIR", "/run/sidey/apple-prompts"),
-		clientProfile: envOr("SIDEY_ANISETTE_CLIENT_PROFILE", "iloader-2.4.2"),
+		clientProfile: clientProfile(os.Getenv("SIDEY_ANISETTE_CLIENT_PROFILE")),
 	}
 	var err error
 	cfg.providers, err = configuredProviders(cfg.anisetteURL, os.Getenv("SIDEY_ANISETTE_FALLBACK_URLS"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if cfg.clientProfile != "iloader-2.4.2" && cfg.clientProfile != "october" && cfg.clientProfile != "provider" {
-		log.Fatal("invalid SIDEY_ANISETTE_CLIENT_PROFILE")
+	if cfg.clientProfile == "" {
+		log.Fatal("invalid SIDEY_ANISETTE_CLIENT_PROFILE (current|provider|custom)")
 	}
 	// Optional credentials: env vars take precedence; fall back to the
 	// compose-mounted secret, then a credentials file in the state dir.
@@ -603,6 +603,7 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 				details = signResult.Error
 			}
 		}
+		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
@@ -700,7 +701,7 @@ func runExportP12Job(cfg config, agentKey, jobID string, rawParams json.RawMessa
 			"state decrypt failed: "+err.Error(), nil)
 		return
 	}
-	log.Printf("job %s: exporting p12 for %s (machine %s)", jobID, appleID, machineName)
+	log.Printf("job %s: exporting p12 (machine %s)", jobID, machineName)
 
 	p12Path := filepath.Join(workDir, "certificate.p12")
 	result, err := runP12export(cfg, appleID, applePassword, machineName, p12Path)
@@ -713,6 +714,7 @@ func runExportP12Job(cfg config, agentKey, jobID string, rawParams json.RawMessa
 		if result != nil && result.Error != "" {
 			details = result.Error
 		}
+		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
@@ -826,6 +828,7 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 		if result != nil && result.Error != "" {
 			details = result.Error
 		}
+		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)

@@ -57,6 +57,13 @@ func TestBackupFreshness(t *testing.T) {
 	if !configured || lastAt != nil || age != nil || !stale {
 		t.Errorf("empty dir: configured=%v lastAt=%v age=%v stale=%v, want true/nil/nil/true", configured, lastAt, age, stale)
 	}
+	// A failed run leaves only its lock behind; that is not a backup.
+	if err := os.WriteFile(filepath.Join(dir, ".lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, lastAt, _, stale := backupFreshness(dir, now); lastAt != nil || !stale {
+		t.Error("a lock file must not count as a backup")
+	}
 	// Recent backup dir: fresh, age ~1h.
 	recent := filepath.Join(dir, "sidey-20261216T000000Z-abc")
 	if err := os.Mkdir(recent, 0o755); err != nil {

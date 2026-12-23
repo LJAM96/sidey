@@ -142,6 +142,11 @@ func backupFreshness(dir string, now time.Time) (configured bool, lastAt *time.T
 	}
 	var newest time.Time
 	for _, e := range entries {
+		// Only finished snapshots count. A failed run still touches its lock
+		// and staging entries, which must not make backups look fresh.
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sidey-") {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue

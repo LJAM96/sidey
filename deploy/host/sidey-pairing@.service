@@ -16,3 +16,6 @@ RuntimeMaxSec=180
 NoNewPrivileges=yes
 UMask=0077
 ExecStopPost=/usr/bin/rm -f /run/sidey/pairing-active
+# If the session was killed or timed out, the helper could not resume the
+# tunnel itself. Starting an already running unit is a no-op.
+ExecStopPost=-/usr/bin/systemctl --no-block start sidey-wireless-tunnel.service

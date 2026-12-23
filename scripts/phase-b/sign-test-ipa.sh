@@ -36,6 +36,7 @@ OUTPUT_IPA="${2:-$PWD/test-signed.ipa}"
 # Build the headless signer once (mirrors wireless-install.sh).
 if [ ! -x "$SIGNONLY_BIN" ]; then
     echo "building signonly..." >&2
+    # shellcheck disable=SC1090
     source ~/.cargo/env 2>/dev/null || true
     (cd "$ISIDELOAD_DIR" && cargo build --release -p signonly)
 fi

@@ -5,7 +5,33 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::apple_account::{TwoFactorCallbackParams, TwoFactorCallbackResponse};
+use rootcause::prelude::*;
+
+use super::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse};
+use crate::{anisette::remote_v3::RemoteV3AnisetteProvider, util::storage::SideloadingStorage};
+
+/// Sign in on behalf of the headless tools, routing 2FA through the worker.
+///
+/// Automatic 429 retries are disabled: upstream repeats the request with no
+/// delay, which turns a rate limit into an account lock. The worker's own
+/// backoff decides when to try again.
+pub async fn sign_in(
+    apple_id: &str,
+    password: &str,
+    anisette_url: &str,
+    storage: Box<dyn SideloadingStorage>,
+) -> Result<AppleAccount, Report> {
+    let provider = RemoteV3AnisetteProvider::new(anisette_url, storage, "2".to_string())?;
+    AppleAccount::builder(apple_id)
+        .anisette_provider(provider)
+        .err_429_retries(None)
+        .login(password, |params: TwoFactorCallbackParams| async move {
+            Ok(tokio::task::spawn_blocking(move || request_code(&params))
+                .await
+                .unwrap_or(TwoFactorCallbackResponse::Abort))
+        })
+        .await
+}
 
 pub fn request_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
     if let Some(root) = std::env::var_os("SIDEY_SIGNING_PROMPT_DIR") {
@@ -72,5 +98,67 @@ fn interpret(answer: &str, params: &TwoFactorCallbackParams) -> TwoFactorCallbac
             }
             TwoFactorCallbackResponse::Abort
         }
+    }
+}
+
+/// Map a failure to the stable category the control plane acts on.
+pub fn classify(error: &Report) -> (String, String) {
+    let message = format!("{error:?}").replace('\n', " ");
+    let known = error
+        .iter_reports()
+        .find_map(|node| node.downcast_current_context::<crate::SideloadError>());
+    let category = match known {
+        Some(crate::SideloadError::DeveloperError(7460, _)) => "certificate",
+        Some(crate::SideloadError::AuthWithMessage(_, _)) => "auth",
+        _ => classify_message(&message),
+    };
+    (category.to_string(), message)
+}
+
+fn classify_message(message: &str) -> &'static str {
+    let lower = message.to_lowercase();
+    let any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if any(&["grandslam", "url bag"]) && any(&["429", "503", "too many requests"]) {
+        "apple_unavailable"
+    } else if any(&["anisette", "provisioning socket", "failed to provision"]) {
+        "anisette"
+    } else if any(&["certificate identity", "maximum number of certificates", "csr"])
+        || (lower.contains("certificate") && lower.contains("quota"))
+    {
+        "certificate"
+    } else if any(&["log in", "login", "sign in", "two factor", "2fa", "verification code"]) {
+        "auth"
+    } else if any(&["provisioning profile", "app id"]) {
+        "provisioning"
+    } else if lower.contains("entitlement") {
+        "entitlement"
+    } else if any(&["failed to sign app", "codesign"]) {
+        "codesign"
+    } else if any(&["connect", "timeout", "timed out", "dns", "tls", "error sending request"]) {
+        "network"
+    } else {
+        "other"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_rate_limits_are_not_reported_as_bad_credentials() {
+        assert_eq!(
+            classify_message("Failed to log in: Received error response from grandslam 503"),
+            "apple_unavailable"
+        );
+        assert_eq!(
+            classify_message("Failed to log in: Failed to get anisette data"),
+            "anisette"
+        );
+        assert_eq!(classify_message("Failed to log in: bad password"), "auth");
+        assert_eq!(
+            classify_message("Not enough available app IDs. 1 is required"),
+            "provisioning"
+        );
     }
 }

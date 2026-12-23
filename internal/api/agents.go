@@ -278,17 +278,13 @@ func (s *Server) handleEnrolAgent(w http.ResponseWriter, r *http.Request) {
 // fall back to the default (device-scoped) role so a delete-race cannot
 // accidentally elevate an attacker.
 func (s *Server) agentRole(r *http.Request, agentID uuid.UUID) string {
-	var role, name string
+	// The role comes only from the administrator's enrolment token. The name is
+	// chosen by the enrolling client, so it must never influence authority.
+	var role string
 	err := s.pool.QueryRow(r.Context(),
-		`SELECT role, name FROM agents WHERE id = $1`, agentID).Scan(&role, &name)
-	if err == nil {
-		if name == "signing-worker" && role != "signing_worker" {
-			_, _ = s.pool.Exec(r.Context(), `UPDATE agents SET role = 'signing_worker' WHERE id = $1`, agentID)
-			return "signing_worker"
-		}
-		if role != "" {
-			return role
-		}
+		`SELECT role FROM agents WHERE id = $1`, agentID).Scan(&role)
+	if err == nil && role != "" {
+		return role
 	}
 	return defaultAgentRole
 }

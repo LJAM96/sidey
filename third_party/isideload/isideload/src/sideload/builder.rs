@@ -1,13 +1,14 @@
 use std::fmt::Display;
 
 use crate::{
-    dev::{
-        certificates::DevelopmentCertificate, developer_session::DeveloperSession,
-        device_type::DeveloperDeviceType, teams::DeveloperTeam,
+    dev::{developer_session::DeveloperSession, device_type::DeveloperDeviceType, teams::DeveloperTeam},
+    sideload::{bundle::Bundle, sideloader::Sideloader},
+    util::{
+        callbacks::{ExtensionsBehaviorCallback, MaxCertsCallback},
+        storage::SideloadingStorage,
     },
-    sideload::sideloader::Sideloader,
-    util::storage::SideloadingStorage,
 };
+use rootcause::prelude::*;
 
 /// Configuration for selecting a developer team during sideloading
 ///
@@ -34,53 +35,49 @@ impl Display for TeamSelection {
 }
 
 /// Behavior when the maximum number of development certificates is reached
-pub enum MaxCertsBehavior {
+pub enum MaxCertsBehavior<C: MaxCertsCallback> {
     /// If the maximum number of certificates is reached, revoke certs until it is possible to create a new certificate
     Revoke,
     /// If the maximum number of certificates is reached, return an error instead of creating a new certificate
     Error,
     /// If the maximum number of certificates is reached, prompt the user to select which certificates to revoke until it is possible to create a new certificate
-    Prompt(Box<dyn Fn(&Vec<DevelopmentCertificate>) -> Option<Vec<String>> + Send + Sync>),
+    Prompt(C),
 }
 
-/// The actual behavior choices for extensions (non-prompt variants)
-pub enum ExtensionsBehaviorChoice {
+#[derive(Debug, Clone)]
+/// Behavior used when an app contains sub bundles
+pub enum ExtensionsBehavior {
     /// Use the main app id/profile for all sub-bundles
     ReuseMain,
     /// Create separate app ids/profiles for each sub-bundle
     RegisterAll,
-    /// Remove all sub-bundles
-    RemoveExtensions,
+    // Remove all sub-bundles
+    // RemoveExtensions,
 }
 
-// /// Behavior used when an app contains sub bundles
-// pub enum ExtensionsBehavior {
-//     /// Use the main app id/profile for all sub-bundles
-//     ReuseMain,
-//     /// Create separate app ids/profiles for each sub-bundle
-//     RegisterAll,
-//     /// Remove all sub-bundles
-//     RemoveExtensions,
-//     /// Prompt the user to choose one of the above behaviors
-//     Prompt(fn(&Vec<String>) -> ExtensionsBehaviorChoice),
-// }
+/// How to decide which ExtensionsBehavior to use
+pub enum ExtensionsBehaviorSelection<C: ExtensionsBehaviorCallback> {
+    /// Specify a behavior to use for all apps
+    Fixed(ExtensionsBehavior),
+    /// Callback function to choose every time an app has extensions
+    Prompt(C),
+}
 
-// impl From<ExtensionsBehaviorChoice> for ExtensionsBehavior {
-//     fn from(choice: ExtensionsBehaviorChoice) -> Self {
-//         match choice {
-//             ExtensionsBehaviorChoice::ReuseMain => ExtensionsBehavior::ReuseMain,
-//             ExtensionsBehaviorChoice::RegisterAll => ExtensionsBehavior::RegisterAll,
-//             ExtensionsBehaviorChoice::RemoveExtensions => ExtensionsBehavior::RemoveExtensions,
-//         }
-//     }
-// }
+impl<C: ExtensionsBehaviorCallback> ExtensionsBehaviorSelection<C> {
+    pub async fn behavior(&self, extensions: &[Bundle]) -> Result<ExtensionsBehavior, Report> {
+        match self {
+            ExtensionsBehaviorSelection::Fixed(b) => Ok(b.clone()),
+            ExtensionsBehaviorSelection::Prompt(callback) => callback(extensions).await,
+        }
+    }
+}
 
-pub struct SideloaderBuilder {
+pub struct SideloaderBuilder<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
     developer_session: DeveloperSession,
     apple_email: String,
     team_selection: Option<TeamSelection>,
-    max_certs_behavior: Option<MaxCertsBehavior>,
-    //extensions_behavior: Option<ExtensionsBehavior>,
+    max_certs_behavior: Option<MaxCertsBehavior<C>>,
+    extensions_behavior: Option<ExtensionsBehaviorSelection<E>>,
     storage: Option<Box<dyn SideloadingStorage>>,
     machine_name: Option<String>,
     delete_app_after_install: bool,
@@ -88,7 +85,7 @@ pub struct SideloaderBuilder {
     source_url: Option<String>,
 }
 
-impl SideloaderBuilder {
+impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E> {
     /// Create a new `SideloaderBuilder` with the provided Apple developer session and Apple ID email.
     pub fn new(developer_session: DeveloperSession, apple_email: String) -> Self {
         SideloaderBuilder {
@@ -99,9 +96,9 @@ impl SideloaderBuilder {
             apple_email,
             max_certs_behavior: None,
             delete_app_after_install: true,
+            extensions_behavior: None,
             device_type: None,
             source_url: None,
-            // extensions_behavior: None,
         }
     }
 
@@ -134,7 +131,7 @@ impl SideloaderBuilder {
     }
 
     /// Set the behavior for when the maximum number of development certificates is reached
-    pub fn max_certs_behavior(mut self, behavior: MaxCertsBehavior) -> Self {
+    pub fn max_certs_behavior(mut self, behavior: MaxCertsBehavior<C>) -> Self {
         self.max_certs_behavior = Some(behavior);
         self
     }
@@ -145,6 +142,10 @@ impl SideloaderBuilder {
         self
     }
 
+    pub fn extensions_behavior(mut self, behavior: ExtensionsBehaviorSelection<E>) -> Self {
+        self.extensions_behavior = Some(behavior);
+        self
+    }
     /// Set the device type (iOS, tvOS, ... ) used for device registration,
     /// App ID registration and provisioning profile downloads. Defaults to
     /// iOS when unset (matching the classic sideloading behaviour).
@@ -160,13 +161,13 @@ impl SideloaderBuilder {
         self
     }
 
-    // pub fn extensions_behavior(mut self, behavior: ExtensionsBehavior) -> Self {
-    //     self.extensions_behavior = Some(behavior);
-    //     self
-    // }
 
     /// Build the `Sideloader` instance with the provided configuration
-    pub fn build(self) -> Sideloader {
+    pub fn build(self) -> Sideloader<C, E>
+    where
+        C: MaxCertsCallback,
+        E: ExtensionsBehaviorCallback,
+    {
         Sideloader::new(
             self.developer_session,
             self.apple_email,
@@ -175,8 +176,10 @@ impl SideloaderBuilder {
             self.machine_name.unwrap_or_else(|| "isideload".to_string()),
             self.storage
                 .unwrap_or_else(|| Box::new(crate::util::storage::new_storage())),
-            // self.extensions_behavior
-            //     .unwrap_or(ExtensionsBehavior::RegisterAll),
+            self.extensions_behavior
+                .unwrap_or(ExtensionsBehaviorSelection::Fixed(
+                    ExtensionsBehavior::RegisterAll,
+                )),
             self.delete_app_after_install,
             self.device_type,
             self.source_url,

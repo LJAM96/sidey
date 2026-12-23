@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use crate::util::callbacks::TwoFactorCallback;
 use crate::{
-    SideloadError,
-    anisette::{AnisetteData, AnisetteDataGenerator},
+    anisette::AnisetteDataGenerator,
     auth::{
         builder::AppleAccountBuilder,
         grandslam::{GrandSlam, GrandSlamErrorChecker},
@@ -14,7 +14,6 @@ use aes::{
     cipher::{block_padding::Pkcs7, consts::U16},
 };
 use aes_gcm::{AeadInOut, AesGcm, KeyInit, Nonce};
-use base64::{Engine, prelude::BASE64_STANDARD};
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use hmac::{Hmac, Mac};
 use plist::Dictionary;
@@ -32,8 +31,10 @@ pub struct AppleAccount {
     pub anisette_generator: AnisetteDataGenerator,
     pub grandslam_client: Arc<GrandSlam>,
     pub trusted_phone_numbers: Option<Vec<TrustedNumber>>,
-    login_state: LoginState,
-    debug: bool,
+    pub(crate) login_state: LoginState,
+    pub(crate) debug: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) err_429_retries: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,7 @@ pub struct TrustedNumber {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TwoFactorCallbackParams {
+    pub last_error: Option<String>,
     // If this is true, we don't know what's going to work, so present the user with all the options and let them choose
     pub unknown: bool,
     pub sms: bool,
@@ -67,7 +69,7 @@ pub struct TwoFactorCallbackParams {
     pub selected_number_id: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TwoFactorCallbackResponse {
     SubmitCode(String),
     SendSms(u32),
@@ -76,15 +78,20 @@ pub enum TwoFactorCallbackResponse {
     Abort,
 }
 
-#[derive(Debug, Clone)]
-pub struct SMSTwoFactorError {
-    pub code: String,
-    pub title: String,
-    pub message: String,
+/// Extracts the resync SIM (base64 `X-Apple-I-MD-DATA`) from a GSA response that
+/// demands an anisette resync (`Status.hsc == 434`); `None` otherwise.
+fn resync_sim(resp: &plist::Dictionary) -> Option<String> {
+    use base64::prelude::*;
+    let status = resp.get("Status")?.as_dictionary()?;
+    if status.get("hsc").and_then(plist::Value::as_signed_integer) != Some(434) {
+        return None;
+    }
+    match status.get("X-Apple-I-MD-DATA")? {
+        plist::Value::Data(d) => Some(BASE64_STANDARD.encode(d)),
+        plist::Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
 }
-
-pub type TwoFactorCallback =
-    Box<dyn Fn(TwoFactorCallbackParams) -> TwoFactorCallbackResponse + Send + Sync>;
 
 impl AppleAccount {
     /// Create a new AppleAccountBuilder with the given email
@@ -106,6 +113,8 @@ impl AppleAccount {
         email: &str,
         anisette_generator: AnisetteDataGenerator,
         debug: bool,
+        proxy_url: Option<String>,
+        err_429_retries: Option<u32>,
     ) -> Result<Self, Report> {
         if debug {
             warn!("Debug mode enabled: this is a security risk!");
@@ -116,7 +125,7 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette client info")?;
 
-        let grandslam_client = GrandSlam::new(client_info, debug).await?;
+        let grandslam_client = GrandSlam::new(client_info, debug, proxy_url.clone()).await?;
 
         Ok(AppleAccount {
             email: email.to_string(),
@@ -126,6 +135,8 @@ impl AppleAccount {
             debug,
             login_state: LoginState::NeedsLogin,
             trusted_phone_numbers: None,
+            last_error: None,
+            err_429_retries,
         })
     }
 
@@ -135,11 +146,17 @@ impl AppleAccount {
     /// - `two_factor_callback`: A callback function that returns the two-factor authentication code
     /// # Errors
     /// Returns an error if the login fails
-    pub async fn login(
-        &mut self,
-        password: &str,
-        two_factor_callback: TwoFactorCallback,
-    ) -> Result<(), Report> {
+    pub async fn login<C>(&mut self, password: &str, two_factor_callback: C) -> Result<(), Report>
+    where
+        C: TwoFactorCallback,
+    {
+        self.login_impl(password, two_factor_callback).await
+    }
+
+    async fn login_impl<C>(&mut self, password: &str, two_factor_callback: C) -> Result<(), Report>
+    where
+        C: TwoFactorCallback,
+    {
         info!("Logging in to Apple ID: {}", censor_email(&self.email));
         if self.debug {
             warn!("Debug mode enabled: this is a security risk!");
@@ -168,9 +185,7 @@ impl AppleAccount {
                     return Ok(());
                 }
                 LoginState::NeedsDevice2FA => {
-                    if self.trusted_phone_numbers.is_none() {
-                        self.trusted_phone_numbers = Some(self.get_trusted_numbers().await?);
-                    }
+                    self.update_trusted_numbers().await;
                     self.send_trusted_device_2fa()
                         .await
                         .context("Failed to complete trusted device 2FA")?;
@@ -178,12 +193,14 @@ impl AppleAccount {
                 }
                 LoginState::NeedsDevice2FAVerification => {
                     let response = two_factor_callback(TwoFactorCallbackParams {
+                        last_error: self.last_error.clone(),
                         unknown: false,
                         sms: false,
                         numbers: self.trusted_phone_numbers.clone().unwrap_or_default(),
                         selected_number_id: None,
-                    });
-
+                    })
+                    .await?;
+                    self.last_error = None;
                     match response {
                         TwoFactorCallbackResponse::SubmitCode(code) => {
                             self.login_state = self
@@ -204,9 +221,7 @@ impl AppleAccount {
                     }
                 }
                 LoginState::NeedsSMS2FA(id) => {
-                    if self.trusted_phone_numbers.is_none() {
-                        self.trusted_phone_numbers = Some(self.get_trusted_numbers().await?);
-                    }
+                    self.update_trusted_numbers().await;
                     info!("SMS 2FA required");
                     self.login_state = self
                         .send_sms_2fa(id)
@@ -216,11 +231,13 @@ impl AppleAccount {
                 LoginState::NeedsSMS2FAVerification(id) => {
                     let response = two_factor_callback(TwoFactorCallbackParams {
                         unknown: false,
+                        last_error: self.last_error.clone(),
                         sms: true,
                         numbers: self.trusted_phone_numbers.clone().unwrap_or_default(),
                         selected_number_id: Some(id),
-                    });
-
+                    })
+                    .await?;
+                    self.last_error = None;
                     match response {
                         TwoFactorCallbackResponse::SubmitCode(code) => {
                             self.login_state = self
@@ -262,11 +279,13 @@ impl AppleAccount {
                     );
                     let response = two_factor_callback(TwoFactorCallbackParams {
                         unknown: true,
+                        last_error: self.last_error.clone(),
                         sms: false,
                         numbers: self.trusted_phone_numbers.clone().unwrap_or_default(),
                         selected_number_id: None,
-                    });
-
+                    })
+                    .await?;
+                    self.last_error = None;
                     match response {
                         TwoFactorCallbackResponse::SubmitCode(_) => {
                             bail!("Cannot submit code without knowing which method to use");
@@ -313,322 +332,6 @@ impl AppleAccount {
         Ok(pet)
     }
 
-    async fn send_trusted_device_2fa(&mut self) -> Result<(), Report> {
-        debug!("Trusted device 2FA required");
-
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for 2FA")?;
-
-        let request_code_url = self
-            .grandslam_client
-            .get_url("trustedDeviceSecondaryAuth")?;
-
-        self.grandslam_client
-            .get(&request_code_url)?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .send()
-            .await
-            .context("Failed to request trusted device 2fa")?
-            .error_for_status()
-            .context("Trusted device 2FA request failed")?;
-
-        info!("Trusted device 2FA request sent");
-
-        Ok(())
-    }
-
-    async fn verify_trusted_device_2fa(&mut self, code: String) -> Result<LoginState, Report> {
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for 2FA")?;
-
-        let submit_code_url = self.grandslam_client.get_url("validateCode")?;
-
-        let res = self
-            .grandslam_client
-            .get(&submit_code_url)?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .header("security-code", code)
-            .send()
-            .await
-            .context("Failed to submit trusted device 2fa code")?
-            .error_for_status()
-            .context("Trusted device 2FA code submission failed")?
-            .text()
-            .await
-            .context("Failed to read trusted device 2FA response text")?;
-
-        let plist: Dictionary = plist::from_bytes(res.as_bytes())
-            .context("Failed to parse trusted device response plist")
-            .attach_with(|| res.clone())?;
-        let res = plist
-            .check_grandslam_error()
-            .context("Trusted device 2FA rejected");
-        if let Err(ref report) = res {
-            for cause in report.iter_reports() {
-                if let Some(err) = cause.downcast_current_context::<SideloadError>() {
-                    match err {
-                        &SideloadError::AuthWithMessage(code, ref message) => match code {
-                            // Incorrect Verification Code, let the user try again
-                            -21669 => {
-                                warn!("{} - {}", code, message);
-                                return Ok(LoginState::NeedsDevice2FAVerification);
-                            }
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-            }
-        }
-        res?;
-
-        debug!("Trusted device 2FA completed, need to login again");
-
-        Ok(LoginState::NeedsLogin)
-    }
-
-    async fn send_sms_2fa(&mut self, id: u32) -> Result<LoginState, Report> {
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for 2FA")?;
-
-        //let request_code_url = self.grandslam_client.get_url("secondaryAuth")?;
-
-        // self.grandslam_client
-        //     .get_sms(&request_code_url)?
-        //     .headers(self.build_2fa_headers(&anisette_data).await?)
-        //     .send()
-        //     .await
-        //     .context("Failed to request SMS 2FA")?
-        //     .error_for_status()
-        //     .context("SMS 2FA request failed")?;
-
-        let send_body = serde_json::json!({
-            "phoneNumber": {
-                "id": id
-            },
-            "mode": "sms"
-        });
-
-        let res = self
-            .grandslam_client
-            .put_sms("https://gsa.apple.com/auth/verify/phone")?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .body(send_body.to_string())
-            .send()
-            .await
-            .context("Failed to request SMS 2FA")?;
-
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res
-                .text()
-                .await
-                .context("Failed to read SMS 2FA error response text")?;
-            // try to parse as json, if it fails, just bail with the text
-            let error = Self::parse_sms_error(text, status.as_u16())?;
-
-            if error.code == "-28248" {
-                // Verification codes can’t be sent to this phone number at this time. Please try again later.
-                warn!("{} - {}", error.title, error.message);
-                return Ok(LoginState::NeedsUnknown2FA);
-            }
-
-            if error.code == "-22979" {
-                // Too many verification codes have been sent. - Enter the last code you received or try again later.
-                warn!("{} - {}", error.title, error.message);
-                return Ok(LoginState::NeedsUnknown2FA);
-            }
-
-            if error.code == "-22981" {
-                // Too many verification codes have been sent. - Enter the last code you received or try again later.
-                // Not sure why there are two identical errors with different codes
-                warn!("{} - {}", error.title, error.message);
-                return Ok(LoginState::NeedsUnknown2FA);
-            }
-
-            bail!(
-                "SMS 2FA request failed (code {}): {} - {}",
-                error.code,
-                error.title,
-                error.message
-            );
-        };
-
-        info!("SMS 2FA request sent");
-
-        Ok(LoginState::NeedsSMS2FAVerification(id))
-    }
-
-    async fn verify_sms_2fa(&mut self, code: String, id: u32) -> Result<LoginState, Report> {
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for 2FA")?;
-
-        let body = serde_json::json!({
-            "securityCode": {
-                "code": code
-            },
-            "phoneNumber": {
-                "id": id
-            },
-            "mode": "sms"
-        });
-
-        let res = self
-            .grandslam_client
-            .post_sms("https://gsa.apple.com/auth/verify/phone/securitycode")?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .body(body.to_string())
-            .send()
-            .await
-            .context("Failed to submit SMS 2FA code")?;
-
-        let status = res.status();
-        let text = res
-            .text()
-            .await
-            .context("Failed to read SMS 2FA error response text")?;
-        if !status.is_success() {
-            // try to parse as json, if it fails, just bail with the text
-            let error = Self::parse_sms_error(text, status.as_u16())?;
-
-            if error.code == "-21669" {
-                // Incorrect Verification Code, let the user try again
-                warn!("{} - {}", error.title, error.message);
-                return Ok(LoginState::NeedsSMS2FAVerification(id));
-            }
-
-            bail!(
-                "SMS 2FA code submission failed (code {}): {} - {}",
-                error.code,
-                error.title,
-                error.message
-            );
-        };
-
-        debug!("SMS 2FA completed, need to login again");
-        Ok(LoginState::NeedsLogin)
-    }
-
-    fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(service_errors) = json.get("serviceErrors")
-            && let Some(first_error) = service_errors.as_array().and_then(|arr| arr.first())
-        {
-            let code = first_error
-                .get("code")
-                .and_then(|c| c.as_str())
-                .unwrap_or("unknown");
-            let title = first_error
-                .get("title")
-                .and_then(|t| t.as_str())
-                .unwrap_or("No title provided");
-            let message = first_error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("No message provided");
-
-            return Ok(SMSTwoFactorError {
-                code: code.to_string(),
-                title: title.to_string(),
-                message: message.to_string(),
-            });
-        }
-        bail!(
-            "SMS 2FA code submission failed with http status {}: {}",
-            status,
-            text
-        );
-    }
-
-    async fn get_trusted_numbers(&mut self) -> Result<Vec<TrustedNumber>, Report> {
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for 2FA")?;
-
-        let res = self
-            .grandslam_client
-            .get_sms("https://gsa.apple.com/auth")?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .send()
-            .await?;
-
-        let status = res.status().as_u16();
-        let text = res
-            .text()
-            .await
-            .context("Failed to read SMS 2FA error response text")?;
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(numbers) = json.get("trustedPhoneNumbers")
-        {
-            let numbers: Vec<TrustedNumber> = serde_json::from_value(numbers.clone())
-                .context("Failed to parse trusted phone numbers")?;
-            debug!(
-                "Retrieved {} trusted phone numbers (status {}): {:?}",
-                numbers.len(),
-                status,
-                numbers
-            );
-            return Ok(numbers);
-        }
-
-        bail!(
-            "Failed to retrieve trusted phone numbers (status {}): {}",
-            status,
-            text
-        );
-    }
-
-    fn select_number(&self, selected_number_id: u32) -> Result<LoginState, Report> {
-        let numbers = self.trusted_phone_numbers.clone().unwrap_or_default();
-        if let Some(number) = numbers.iter().find(|n| n.id == selected_number_id) {
-            debug!("Selected trusted number: {}", number.number_with_dial_code);
-            return Ok(LoginState::NeedsSMS2FA(number.id));
-        }
-        bail!("Selected trusted number ID not found in trusted numbers");
-    }
-
-    async fn build_2fa_headers(&self, anisette_data: &AnisetteData) -> Result<HeaderMap, Report> {
-        let mut headers = anisette_data.get_header_map()?;
-
-        let spd = self
-            .spd
-            .as_ref()
-            .ok_or_else(|| report!("SPD data not available, cannot build 2FA headers"))?;
-
-        let adsid = spd
-            .get_str("adsid")
-            .context("Failed to build 2FA headers")?;
-        let token = spd
-            .get_str("GsIdmsToken")
-            .context("Failed to build 2FA headers")?;
-        let identity = BASE64_STANDARD.encode(format!("{}:{}", adsid, token));
-
-        headers.insert(
-            "X-Apple-Identity-Token",
-            reqwest::header::HeaderValue::from_str(&identity)?,
-        );
-        headers.insert(
-            "X-Apple-I-MD-RINFO",
-            reqwest::header::HeaderValue::from_str(&anisette_data.routing_info)?,
-        );
-
-        Ok(headers)
-    }
-
     async fn login_inner(&mut self, password: &str) -> Result<LoginState, Report> {
         let anisette_data = self
             .anisette_generator
@@ -645,29 +348,24 @@ impl AppleAccount {
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let req1 = plist!(dict {
-            "Header": {
-                "Version": "1.0.1"
-            },
-            "Request": {
-                "A2k": a_pub, // A2k = client public ephemeral
-                "cpd": cpd.clone(), // cpd = client provided data
-                "o": "init", // o = operation
-                "ps": [ // ps = protocols supported
-                    "s2k",
-                    "s2k_fo"
-                ],
-                "u": self.email.clone(), // u = username
-            }
-        });
+        let mut raw_response = self
+            .send_init_request(&gs_service_url, &cpd, &a_pub)
+            .await?;
 
-        debug!("Sending initial login request");
-
-        let response = self
-            .grandslam_client
-            .plist_request(&gs_service_url, &req1, None)
-            .await
-            .context("Failed to send initial login request")?
+        if let Some(sim) = resync_sim(&raw_response) {
+            debug!("Anisette resync required (hsc 434); syncing then retrying init");
+            let fresh_anisette = self
+                .anisette_generator
+                .resync(&sim)
+                .await
+                .context("Anisette resync failed")?;
+            let fresh_cpd = fresh_anisette.get_client_provided_data();
+            raw_response = self
+                .send_init_request(&gs_service_url, &fresh_cpd, &a_pub)
+                .await
+                .context("Failed to send resynced init request")?;
+        }
+        let response = raw_response
             .check_grandslam_error()
             .context("GrandSlam error during initial login request")?;
 
@@ -734,7 +432,12 @@ impl AppleAccount {
 
         let response2 = self
             .grandslam_client
-            .plist_request(&gs_service_url, &req2, Some(close_headers))
+            .plist_request(
+                &gs_service_url,
+                &req2,
+                Some(close_headers),
+                self.err_429_retries,
+            )
             .await
             .context("Failed to send proof login request")?
             .check_grandslam_error()
@@ -771,12 +474,36 @@ impl AppleAccount {
         if let Some(plist::Value::String(s)) = status.get("au") {
             return Ok(match s.as_str() {
                 "trustedDeviceSecondaryAuth" => LoginState::NeedsDevice2FA,
-                "secondaryAuth" => LoginState::NeedsSMS2FA(
-                    1, /* Just start by trying 1, user can correct after */
-                ),
+                "secondaryAuth" => {
+                    self.update_trusted_numbers().await;
+                    LoginState::NeedsSMS2FA(
+                        self.trusted_phone_numbers
+                            .as_ref()
+                            .and_then(|numbers| numbers.first())
+                            .map(|number| number.id)
+                            .unwrap_or(1 /* Just start by trying 1, user can correct after */),
+                    )
+                }
                 "repair" => LoginState::LoggedIn, // Just means that you don't have 2FA set up
                 unknown => LoginState::NeedsExtraStep(unknown.to_string()),
             });
+        }
+
+        if let Some(plist::Value::Integer(hsc)) = status.get("hsc") {
+            match hsc.as_signed() {
+                Some(200) => {}
+                Some(409) => {
+                    info!("2FA code already sent");
+                    self.update_trusted_numbers().await;
+                    return Ok(LoginState::NeedsDevice2FAVerification);
+                }
+                Some(code) => {
+                    warn!("Unknown status code {}: {:?}", code, status);
+                }
+                None => {
+                    warn!("Unknown status code (invalid integer): {:?}", status);
+                }
+            }
         }
 
         Ok(LoginState::LoggedIn)
@@ -837,7 +564,7 @@ impl AppleAccount {
 
         let resp = self
             .grandslam_client
-            .plist_request(&gs_service_url, &request, None)
+            .plist_request(&gs_service_url, &request, None, self.err_429_retries)
             .await
             .context("Failed to send app token request")?
             .check_grandslam_error()
@@ -884,6 +611,36 @@ impl AppleAccount {
         info!("Successfully retrieved app token for {}", app);
 
         Ok(app_token)
+    }
+
+    async fn send_init_request(
+        &mut self,
+        gs_service_url: &str,
+        cpd: &Dictionary,
+        a_pub: &[u8],
+    ) -> Result<Dictionary, Report> {
+        debug!("Sending initial login request");
+        let req1 = plist!(dict {
+            "Header": {
+                "Version": "1.0.1"
+            },
+            "Request": {
+                "A2k": a_pub, // A2k = client public ephemeral
+                "cpd": cpd.clone(), // cpd = client provided data
+                "o": "init", // o = operation
+                "ps": [ // ps = protocols supported
+                    "s2k", // password sent as sha256
+                    "s2k_fo" // password sent as utf8 hex string of sha256
+                ],
+                "u": self.email.clone(), // u = username
+            }
+        });
+
+        Ok(self
+            .grandslam_client
+            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
+            .await
+            .context("Failed to send initial login request")?)
     }
 
     fn create_session_key(usr: &ClientVerifier<Sha256>, name: &str) -> Result<Vec<u8>, Report> {
@@ -977,14 +734,9 @@ fn censor_email(email: &str) -> String {
     if let Some(at_pos) = email.find('@') {
         let (local, domain) = email.split_at(at_pos);
         if local.len() <= 2 {
-            format!("{}***{}", &local[0..1], &domain)
+            format!("{}***{}", &local[0..1], domain)
         } else {
-            format!(
-                "{}***{}{}",
-                &local[0..1],
-                &local[local.len() - 1..],
-                &domain
-            )
+            format!("{}***{}{}", &local[0..1], &local[local.len() - 1..], domain)
         }
     } else {
         "***".to_string()

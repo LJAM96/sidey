@@ -7,24 +7,21 @@ use isideload::{
         teams::DeveloperTeam,
     },
     sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
-    util::fs_storage::FsStorage,
+    util::{callbacks::ExtensionsBehaviorCallbackBox, keyring_storage::KeyringStorage},
 };
 use std::{env, path::PathBuf};
 
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
 
-fn storage_dir() -> PathBuf {
-    env::var("SIDEY_ISIDELOAD_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/var/lib/sidey/isideload"))
-}
-
 #[tokio::main]
 async fn main() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
     isideload::init().expect("Failed to initialize error reporting");
     let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::DEBUG)
+        .with_max_level(Level::INFO)
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
@@ -38,67 +35,86 @@ async fn main() {
         args.get(3).unwrap_or(&"".to_string()), // .expect("Please provide the path to the app to install"),
     );
 
-    let get_2fa_code = |params: TwoFactorCallbackParams| {
+    let get_2fa_code = async |params: TwoFactorCallbackParams| {
+        let mut code = String::new();
+
         if params.unknown {
-            println!("The most recently attempted 2FA method failed, please try a different method.");
-        } else if params.sms {
-            println!("SMS 2FA code requested; enter the code from your messages.");
+            println!(
+                "The most recently attempted 2FA Method failed, please try a different method."
+            );
         } else {
             println!(
-                "2FA push sent to your devices. Codes expire quickly; prefer SMS: send 'p<id>' to request one."
+                "Enter the 2FA code sent to {}:",
+                if params.sms {
+                    params
+                        .numbers
+                        .iter()
+                        .find(|n| n.id == params.selected_number_id.unwrap())
+                        .unwrap()
+                        .number_with_dial_code
+                        .clone()
+                } else {
+                    "your devices".to_string()
+                }
             );
         }
-        for n in &params.numbers {
-            println!("SMS number ID {}: {}", n.id, n.number_with_dial_code);
+
+        let other_numbers: Vec<_> = params
+            .numbers
+            .iter()
+            .filter(|n| Some(n.id) != params.selected_number_id)
+            .collect();
+
+        if params.unknown {
+            println!("Enter \"d\" to have the code sent to your devices.");
+        }
+        if params.sms && !params.unknown {
+            println!("Or, enter \"d\" to have the code sent to your devices instead.");
         }
 
-        // Poll /tmp/opencode/2fa-code.txt for up to 10 minutes (SMS codes are
-        // valid for several minutes), then fall back to stdin.
-        let mut code = String::new();
-        for _ in 0..600 {
-            if let Ok(c) = std::fs::read_to_string("/tmp/opencode/2fa-code.txt") {
-                let c = c.trim().to_string();
-                if !c.is_empty() {
-                    std::fs::remove_file("/tmp/opencode/2fa-code.txt").ok();
-                    code = c;
-                    break;
-                }
+        if !other_numbers.is_empty() {
+            println!(
+                "Or, select one of these numbers to receive the code instead. (Type \"p<id>\" to select, e.g. \"p1\"):"
+            );
+            for (_, n) in other_numbers.iter().enumerate() {
+                println!("ID {}: {}", n.id, n.number_with_dial_code);
             }
-            std::thread::sleep(std::time::Duration::from_millis(1000));
         }
-        if code.is_empty() {
-            let _ = std::io::stdin().read_line(&mut code);
+
+        if !params.unknown {
+            println!("Enter \"r\" to resend the code.");
         }
+
+        std::io::stdin().read_line(&mut code).unwrap();
 
         if code.trim().starts_with('p') {
             let selected_id = code.trim()[1..].parse::<u32>().unwrap();
-            return TwoFactorCallbackResponse::SendSms(selected_id);
+            return Ok(TwoFactorCallbackResponse::SendSms(selected_id));
         }
 
         if code.trim() == "d" {
-            return TwoFactorCallbackResponse::SendToDevices;
+            return Ok(TwoFactorCallbackResponse::SendToDevices);
         }
 
         if code.trim() == "r" && !params.unknown {
-            return TwoFactorCallbackResponse::ResendCode;
+            return Ok(TwoFactorCallbackResponse::ResendCode);
         }
 
-        TwoFactorCallbackResponse::SubmitCode(code.trim().to_string())
+        Ok(TwoFactorCallbackResponse::SubmitCode(
+            code.trim().to_string(),
+        ))
     };
 
     let account = AppleAccount::builder(apple_id)
         .anisette_provider(
-            RemoteV3AnisetteProvider::default()
+            RemoteV3AnisetteProvider::default_provider()
                 .unwrap()
-                .set_url(&std::env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()))
-                .set_serial_number("2".to_string())
-                .set_storage(Box::new(FsStorage::new(storage_dir()))),
+                .set_serial_number("2".to_string()),
         )
-        .login(apple_password, Box::new(get_2fa_code))
+        .login(apple_password, get_2fa_code)
         .await;
 
     let mut account = account.unwrap();
-    println!("LOGIN OK - account: {}", apple_id);
 
     let dev_session = DeveloperSession::from_account(&mut account)
         .await
@@ -121,10 +137,25 @@ async fn main() {
         .to_provider(UsbmuxdAddr::from_env_var().unwrap(), "isideload-demo");
 
     let team_selection_prompt = |teams: &Vec<DeveloperTeam>| {
-        teams.first().map(|t| t.team_id.clone())
+        println!("Please select a team:");
+        for (index, team) in teams.iter().enumerate() {
+            println!(
+                "{}: {} ({})",
+                index + 1,
+                team.name.as_deref().unwrap_or("<Unnamed>"),
+                team.team_id
+            );
+        }
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        let selection = input.trim().parse::<usize>().ok()?;
+        if selection == 0 || selection > teams.len() {
+            return None;
+        }
+        Some(teams[selection - 1].team_id.clone())
     };
 
-    let cert_selection_prompt = |certs: &Vec<DevelopmentCertificate>| {
+    let cert_selection_prompt = async |certs: Vec<DevelopmentCertificate>| {
         println!("Maximum number of certificates reached. Please select certificates to revoke:");
         for (index, cert) in certs.iter().enumerate() {
             println!(
@@ -144,24 +175,35 @@ async fn main() {
             .filter(|&n| n > 0 && n <= certs.len())
             .collect();
         if selections.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(
+        Ok(Some(
             selections
                 .into_iter()
                 .map(|n| certs[n - 1].serial_number.clone().unwrap_or_default())
                 .collect::<Vec<_>>(),
-        )
+        ))
     };
 
-    let mut sideloader = SideloaderBuilder::new(dev_session, apple_id.to_string())
-        .team_selection(TeamSelection::PromptOnce(team_selection_prompt))
-        .max_certs_behavior(MaxCertsBehavior::Prompt(Box::new(cert_selection_prompt)))
-        .storage(Box::new(FsStorage::new(storage_dir())))
-        .machine_name("isideload-minimal".to_string())
-        .build();
+    let mut sideloader = SideloaderBuilder::<_, ExtensionsBehaviorCallbackBox>::new(
+        dev_session,
+        apple_id.to_string(),
+    )
+    .team_selection(TeamSelection::PromptOnce(team_selection_prompt))
+    .max_certs_behavior(MaxCertsBehavior::Prompt(cert_selection_prompt))
+    .storage(Box::new(KeyringStorage::new("minimal".to_string())))
+    .machine_name("isideload-minimal".to_string())
+    .build();
 
-    let result = sideloader.install_app(&provider, app_path, true).await;
+    let result = sideloader
+        .install_app(
+            &provider,
+            app_path,
+            true,
+            None::<fn(f32) -> std::future::Ready<()>>,
+            None,
+        )
+        .await;
     match result {
         Ok(_) => println!("App installed successfully"),
         Err(e) => panic!("{}", e),

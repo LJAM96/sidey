@@ -80,6 +80,7 @@ echo "bundle id: $BUNDLE_ID"
 
 # Confirm the paired TV is reachable and has the expected identity before signing.
 # shellcheck source=scripts/tvos-lib.sh
+# shellcheck source=scripts/tvos-lib.sh
 . "$SCRIPT_DIR/tvos-lib.sh"
 tvos_tunnel_ensure
 tvos_tunnel_wait

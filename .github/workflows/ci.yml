@@ -79,7 +79,7 @@ jobs:
       - name: Shellcheck
         run: |
           shopt -s globstar
-          shellcheck scripts/*.sh scripts/phase-b/*.sh deploy/host/backup-sidey.sh packaging/systemd/build-device-package.sh
+          shellcheck -x scripts/*.sh scripts/phase-b/*.sh deploy/host/backup-sidey.sh packaging/systemd/build-device-package.sh
 
   release:
     name: Linux release build and smoke test
@@ -124,7 +124,7 @@ jobs:
           grep -qi '^set-cookie: __Host-sidey-session=' /tmp/sidey-session-headers
           token="$(curl -fsS -X POST -H 'Content-Type: application/json' \
             -H "Authorization: Bearer $SIDEY_ADMIN_API_KEY" \
-            -d '{"label":"CI worker","role":"signing-worker"}' "$url/api/v1/admin/enrolment-tokens" | jq -er .token)"
+            -d '{"label":"CI worker","role":"signing_worker"}' "$url/api/v1/admin/enrolment-tokens" | jq -er .token)"
           SIDEY_SIGNING_WORKER_TOKEN="$token" docker compose -f deploy/compose.yaml \
             up -d --wait --no-deps signing-worker
           curl -fsS http://127.0.0.1:8090/healthz

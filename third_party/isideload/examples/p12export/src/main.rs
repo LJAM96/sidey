@@ -22,8 +22,7 @@
 //! Failure output (exit code 1):
 //!   {"status":"error","category":"auth|certificate|other","error":"..."}
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
-    auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    auth::sidey_prompt::{classify, sign_in},
     dev::{
         developer_session::DeveloperSession,
         teams::TeamsApi,
@@ -32,7 +31,7 @@ use isideload::{
         builder::MaxCertsBehavior,
         cert_identity::CertificateIdentity,
     },
-    util::fs_storage::FsStorage,
+    util::{callbacks::MaxCertsCallbackBox, fs_storage::FsStorage},
 };
 use std::{
     env,
@@ -62,34 +61,6 @@ fn fail(category: &str, message: &str) -> ! {
     std::process::exit(1);
 }
 
-fn classify(error: &rootcause::Report) -> (String, String) {
-    let message = format!("{error:?}").replace('\n', " ");
-    if let Some(isideload::SideloadError::AuthWithMessage(_, _)) = error
-        .iter_reports()
-        .find_map(|node| node.downcast_current_context::<isideload::SideloadError>())
-    {
-        return ("auth".to_string(), message);
-    }
-    let lower = message.to_lowercase();
-    let category = if lower.contains("sign in") || lower.contains("login")
-        || lower.contains("two factor") || lower.contains("2fa")
-        || lower.contains("verification code")
-    {
-        "auth"
-    } else if lower.contains("failed to retrieve certificate identity")
-        || lower.contains("certificate")
-    {
-        "certificate"
-    } else {
-        "other"
-    };
-    (category.to_string(), message)
-}
-
-fn get_2fa_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
-    isideload::auth::sidey_prompt::request_code(params)
-}
-
 async fn sha256_file(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
@@ -106,6 +77,9 @@ async fn sha256_file(path: &std::path::Path) -> Result<String, Box<dyn std::erro
 
 #[tokio::main]
 async fn main() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
     isideload::init().expect("Failed to initialize error reporting");
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
@@ -129,18 +103,13 @@ async fn main() {
 
     let machine_name = env::var("MACHINE_NAME").unwrap_or_else(|_| "isideload-minimal".to_string());
 
-    let get_2fa_code = |params: TwoFactorCallbackParams| get_2fa_code(&params);
-
-    let account = AppleAccount::builder(&apple_id)
-        .anisette_provider(
-            RemoteV3AnisetteProvider::default()
-                .unwrap()
-                .set_url(&env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()))
-                .set_serial_number("2".to_string())
-                .set_storage(Box::new(FsStorage::new(storage_dir()))),
-        )
-        .login(&apple_password, Box::new(get_2fa_code))
-        .await;
+    let account = sign_in(
+        &apple_id,
+        &apple_password,
+        &env::var("ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6970".to_string()),
+        Box::new(FsStorage::new(storage_dir())),
+    )
+    .await;
     let mut account = match account {
         Ok(a) => a,
         Err(e) => {
@@ -176,7 +145,7 @@ async fn main() {
         &mut dev_session,
         &team,
         storage.as_ref(),
-        &MaxCertsBehavior::Error,
+        &MaxCertsBehavior::<MaxCertsCallbackBox>::Error,
     )
     .await
     {

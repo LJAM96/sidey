@@ -1,0 +1,11 @@
+[Unit]
+Description=Sidey encrypted backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# SIDEY_BACKUP_RECIPIENT=age1... (keep the matching identity off this host)
+EnvironmentFile=/etc/sidey/backup.env
+ExecStart=/opt/sidey/current/scripts/backup-sidey.sh /var/backups/sidey
+UMask=0077
