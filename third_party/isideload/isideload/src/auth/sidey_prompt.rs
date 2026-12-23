@@ -162,3 +162,51 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "tokio-mt"))]
+mod live {
+    use super::*;
+    use crate::{
+        anisette::{AnisetteDataGenerator, AnisetteProvider},
+        auth::grandslam::GrandSlam,
+        util::storage::InMemoryStorage,
+    };
+    use std::sync::Arc;
+
+    /// Checks a provider and client identity against Apple without an account:
+    /// `ANISETTE_URL=https://… cargo test -p isideload -- --ignored provisions`
+    #[tokio::test]
+    #[ignore = "contacts Apple and an anisette provider"]
+    async fn provisions_against_apple() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = std::env::var("ANISETTE_URL").expect("ANISETTE_URL");
+        let provider =
+            RemoteV3AnisetteProvider::new(&url, Box::new(InMemoryStorage::new()), "2".into())
+                .unwrap();
+        let info = provider.get_client_info().await.unwrap();
+        let grandslam = Arc::new(GrandSlam::new(info, false, None).await.unwrap());
+        let mut generator =
+            AnisetteDataGenerator::new(Arc::new(tokio::sync::RwLock::new(provider)));
+        generator.get_anisette_data(grandslam).await.unwrap();
+    }
+
+    /// Apple refuses client identities it dislikes with a 503 before looking at
+    /// the account. A reserved address that cannot exist shows which it is.
+    #[tokio::test]
+    #[ignore = "contacts Apple and an anisette provider"]
+    async fn login_endpoint_accepts_identity() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = std::env::var("ANISETTE_URL").expect("ANISETTE_URL");
+        let error = sign_in(
+            "sidey-probe@example.com",
+            "not-a-password",
+            &url,
+            Box::new(InMemoryStorage::new()),
+        )
+        .await
+        .err()
+        .expect("a non-existent account must not sign in");
+        let (category, message) = classify(&error);
+        assert_eq!(category, "auth", "{message}");
+    }
+}
