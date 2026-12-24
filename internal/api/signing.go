@@ -428,6 +428,19 @@ func (s *Server) handleUploadSignedArtifact(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, status, message)
 	}
 
+	// An account connected in the dashboard has no team until its first
+	// signing. Adopt that row, or the upsert would list the account twice.
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE apple_accounts SET team_identifier = $2
+		WHERE id = (SELECT id FROM apple_accounts
+		            WHERE label = $1 AND team_identifier IS NULL
+		            ORDER BY created_at LIMIT 1)
+		  AND NOT EXISTS (SELECT 1 FROM apple_accounts WHERE team_identifier = $2)`,
+		req.AccountEmail, teamID); err != nil {
+		fail(http.StatusInternalServerError, "account upsert failed")
+		return
+	}
+
 	// Upsert the Apple account by team identifier.
 	var accountID uuid.UUID
 	err = tx.QueryRow(r.Context(), `
@@ -621,6 +634,10 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		       a.last_auth_at, a.registered_app_id_count, a.registered_device_count,
 		       a.app_id_max_quantity, a.app_id_available_quantity,
 		       a.locked, a.failure_count,
+		       CASE WHEN a.auth_state = 'sign_in_failed' THEN (
+		           SELECT j.error_details FROM jobs j
+		           WHERE j.job_type = 'appids' AND j.parameters->>'apple_id' = a.label
+		           ORDER BY j.created_at DESC LIMIT 1) END AS last_error,
 		       COUNT(c.id) AS cert_count
 		FROM apple_accounts a
 		LEFT JOIN certificates c ON c.account_id = a.id AND NOT c.revoked

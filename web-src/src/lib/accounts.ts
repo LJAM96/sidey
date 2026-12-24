@@ -13,6 +13,7 @@ export interface AppleAccount {
   id?: string;
   label?: string;
   auth_state?: string;
+  last_error?: string | null;
   team_identifier?: string | null;
   registered_app_id_count?: number;
   locked?: boolean;
@@ -79,6 +80,20 @@ async function errorMessage(res: FetchResponse): Promise<string> {
     if (body?.error) return body.error;
   } catch {}
   return `HTTP ${res.status}`;
+}
+
+/** What the stored sign-in state means to the person looking at it. */
+export function accountStatus(acc: AppleAccount): string {
+  switch (acc.auth_state) {
+    case "authenticated":
+      return "Signed in";
+    case "authenticating":
+      return "Signing in… Apple may send you a code";
+    case "sign_in_failed":
+      return `Sign-in failed. ${acc.last_error ?? ""} Connect the account again to retry.`.replace(/ {2,}/g, " ");
+    default:
+      return "Not signed in";
+  }
 }
 
 export async function connectAccount(

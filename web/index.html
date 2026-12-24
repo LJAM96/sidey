@@ -2490,7 +2490,7 @@ document.getElementById("addAccountForm").onsubmit = async (e) => {
     closeAddAccountModal();
     document.getElementById("appleIdInput").value = "";
     document.getElementById("applePasswordInput").value = "";
-    alert(`Account ${appleId} added successfully!`);
+    showToast("Signing in to Apple. Enter the code when the prompt appears, within three minutes.");
     fetchDashboard();
   } catch (err) {
     alert("Failed to save account credentials: " + err.message);
@@ -3279,7 +3279,7 @@ async function fetchDashboard() {
                 <span>Team ID: <strong class="mono">${escapeHtml(a.team_identifier || 'Pending')}</strong></span>
                 <span>Devices: <strong>${a.registered_device_count || 0}</strong></span>
                 <span>Certificates: <strong>${a.cert_count || 0} Active</strong>${certExpiryByAccount[a.label] ? ` ${daysLeftBadge(certExpiryByAccount[a.label])}` : ''}</span>
-                <span>Status: <strong class="badge ${a.auth_state === 'authenticated' ? 'badge-success' : 'badge-warning'}" style="font-size:10px; padding:2px 6px;">${escapeHtml(a.auth_state || 'unknown')}</strong></span>
+                <span>Status: <strong class="badge ${a.auth_state === 'authenticated' ? 'badge-success' : 'badge-warning'}" style="font-size:10px; padding:2px 6px;">${escapeHtml(({authenticated: 'signed in', authenticating: 'signing in…', sign_in_failed: 'sign-in failed'})[a.auth_state] || 'not signed in')}</strong>${a.last_error ? ' ' + escapeHtml(a.last_error) : ''}</span>
               </div>
             </div>
           `;

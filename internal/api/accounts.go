@@ -49,24 +49,7 @@ func (s *Server) handleManageAppIDs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "app_ids required for delete"})
 		return
 	}
-	params, err := json.Marshal(map[string]any{"action": req.Action, "apple_id": req.AppleID, "app_ids": req.AppIDs})
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "parameter encoding failed")
-		return
-	}
-	key := "appids:" + req.Action + ":" + req.AppleID
-	if req.Action == "delete" {
-		key += ":" + strings.Join(req.AppIDs, "+")
-	}
-	if err := s.jobs.ReleaseFinished(r.Context(), key); err != nil {
-		s.writeError(w, http.StatusInternalServerError, "failed to create appids job")
-		return
-	}
-	job, err := s.jobs.Create(r.Context(), "admin", jobs.CreateRequest{
-		JobType:        jobs.JobTypeAppIDs,
-		Parameters:     params,
-		IdempotencyKey: key,
-	})
+	job, err := s.enqueueAppIDsJob(r.Context(), req.Action, req.AppleID, req.AppIDs)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "failed to create appids job")
 		return
@@ -76,6 +59,71 @@ func (s *Server) handleManageAppIDs(w http.ResponseWriter, r *http.Request) {
 		"state":    job.State,
 		"job_type": job.JobType,
 	})
+}
+
+// enqueueAppIDsJob queues App ID work, sharing an identical job that is still
+// queued or running so repeated clicks cause only one Apple sign-in.
+func (s *Server) enqueueAppIDsJob(ctx context.Context, action, appleID string, appIDs []string) (*jobs.Job, error) {
+	params, err := json.Marshal(map[string]any{"action": action, "apple_id": appleID, "app_ids": appIDs})
+	if err != nil {
+		return nil, err
+	}
+	key := "appids:" + action + ":" + appleID
+	if action == "delete" {
+		key += ":" + strings.Join(appIDs, "+")
+	}
+	if err := s.jobs.ReleaseFinished(ctx, key); err != nil {
+		return nil, err
+	}
+	return s.jobs.Create(ctx, "admin", jobs.CreateRequest{
+		JobType:        jobs.JobTypeAppIDs,
+		Parameters:     params,
+		IdempotencyKey: key,
+	})
+}
+
+// recordAppleSignIn reflects a finished App ID job in the account's status.
+// The job signs in to Apple, so its outcome is the sign-in's outcome. A failure
+// only settles an account that was still connecting: one that has worked before
+// is not disabled by a passing Apple or network problem.
+func (s *Server) recordAppleSignIn(ctx context.Context, job *jobs.Job) error {
+	var params struct {
+		Action  string `json:"action"`
+		AppleID string `json:"apple_id"`
+	}
+	if err := json.Unmarshal(job.Parameters, &params); err != nil || params.AppleID == "" {
+		return err
+	}
+	if job.State != jobs.StateCompleted {
+		_, err := s.pool.Exec(ctx, `
+			UPDATE apple_accounts
+			SET auth_state = 'sign_in_failed', failure_count = failure_count + 1, updated_at = now()
+			WHERE label = $1 AND auth_state = 'authenticating'`, params.AppleID)
+		return err
+	}
+	var result struct {
+		AppIDs    []json.RawMessage `json:"app_ids"`
+		Max       *int64            `json:"max_quantity"`
+		Available *int64            `json:"available_quantity"`
+	}
+	if len(job.Result) > 0 {
+		if err := json.Unmarshal(job.Result, &result); err != nil {
+			return err
+		}
+	}
+	var registered *int
+	if params.Action == "list" {
+		n := len(result.AppIDs)
+		registered = &n
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE apple_accounts
+		SET auth_state = 'authenticated', failure_count = 0, last_auth_at = now(), updated_at = now(),
+		    registered_app_id_count = COALESCE($2, registered_app_id_count),
+		    app_id_max_quantity = COALESCE($3, app_id_max_quantity),
+		    app_id_available_quantity = COALESCE($4, app_id_available_quantity)
+		WHERE label = $1`, params.AppleID, registered, result.Max, result.Available)
+	return err
 }
 
 // handleUpdateAppleCredentials saves Apple credentials for the signing worker
@@ -121,10 +169,20 @@ func (s *Server) handleUpdateAppleCredentials(w http.ResponseWriter, r *http.Req
 		"apple_id": req.AppleID,
 	}))
 
+	// Sign in now, while the user is here to answer Apple's prompt. Left to
+	// the first signing job, the account would sit at "authenticating" with
+	// nothing happening.
+	job, err := s.enqueueAppIDsJob(r.Context(), "list", req.AppleID, nil)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "credentials saved, but the sign-in could not be started")
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
 		"apple_id": req.AppleID,
-		"message":  "credentials saved; signing worker will authenticate on next sign job",
+		"job_id":   job.ID,
+		"message":  "credentials saved; signing in to Apple",
 	})
 }
 

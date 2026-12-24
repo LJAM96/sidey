@@ -125,6 +125,11 @@ func (s *Server) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if job.JobType == jobs.JobTypeAppIDs && (job.State == jobs.StateCompleted || job.State == jobs.StateFailed) {
+		if err := s.recordAppleSignIn(r.Context(), job); err != nil {
+			s.logger.Error("could not record Apple sign-in outcome", "job", job.ID, "error", err)
+		}
+	}
 	// A job completed by the device service proves the RSD tunnel talked to
 	// the device, so refresh last_connected_at to keep the UI's
 	// phone-freshness warning honest (it is otherwise only set on device

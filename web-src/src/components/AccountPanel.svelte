@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    accountStatus,
     connectAccount,
     deleteAccount,
     fetchSigningPrompts,
@@ -51,7 +52,7 @@
     try {
       await connectAccount(appleId, password);
       password = "";
-      message = `Account ${appleId.trim()} added. Watch for an Apple verification prompt below if one appears.`;
+      message = "Password saved. Signing in to Apple: a verification prompt should appear above within a minute.";
       onChanged();
       void scanPrompt();
     } catch (err) {
@@ -138,7 +139,7 @@
         <li>
           <strong>{acc.label ?? acc.id}</strong>
           <span class="muted">
-            {acc.auth_state ?? "unknown"}
+            {accountStatus(acc)}
             {#if acc.locked}· locked{/if}
             {#if (acc.failure_count ?? 0) > 0}· {acc.failure_count} failure(s){/if}
             {#if acc.registered_app_id_count != null}· {acc.registered_app_id_count} App IDs{/if}
@@ -165,8 +166,8 @@
     </button>
   </form>
   <p class="muted">
-    Credentials go to the signing worker only. If Apple asks for 2FA, a prompt appears above
-    within a few seconds.
+    Credentials go to the signing worker only. Connecting signs in to Apple straight away. Apple
+    will usually send a code, and you have three minutes to enter it above.
   </p>
   {#if message}<p class="message" role="status">{message}</p>{/if}
 </section>
