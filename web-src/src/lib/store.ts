@@ -167,8 +167,11 @@ export function friendlyJobError(job: {
   const details = job.error_details ?? "";
   const cat = job.error_category ?? "";
   const hay = `${details} ${cat}`;
-  if (/rsd|tunnel|wireless/i.test(hay))
-    return "iPhone unreachable — the wireless tunnel can't connect. Unlock the phone, open Tailscale and make sure the VPN is connected (Wi-Fi on). The job retries automatically, or re-run once it's back.";
+  // Installer logs mention the tunnel even when it worked, so match only failures.
+  if (/unreachable|could not connect|(tunnel|rsd)[^\n]*(down|not up|not reachable|timed out)/i.test(hay))
+    return "Device unreachable — the wireless tunnel can't connect. Wake or unlock the device, check that Tailscale is connected on it, then try again.";
+  if (cat === "install_failed")
+    return `Install failed: ${details.trim().split("\n").pop() || "unknown error"}`;
   if (/auth|2fa|two[- ]factor|otp|login|password|credential|anisette|expired/i.test(hay))
     return `Apple account problem: ${details || cat} — refresh the account or re-enter credentials in Settings.`;
   if (/certificate|cert|provisioning|profile|signing/i.test(hay))

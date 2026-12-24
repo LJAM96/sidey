@@ -33,8 +33,8 @@ async def main():
 
     proxy = InstallationProxyService(lockdown=rsd)
 
-    def prog(p, s, **kw):
-        print(f"{p}% {s}", flush=True)
+    def prog(percent, *_):
+        print(f"{percent}%", flush=True)
 
     await proxy.uninstall(args.bundle_identifier, handler=prog)
     print("UNINSTALL COMPLETE", flush=True)

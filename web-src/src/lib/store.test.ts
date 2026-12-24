@@ -174,6 +174,8 @@ describe("friendlyJobError", () => {
     expect(friendlyJobError({ error_details: "rsd tunnel down", error_category: "x" })).toContain("wireless tunnel");
     expect(friendlyJobError({ error_details: "", error_category: "auth" })).toContain("Apple account");
     expect(friendlyJobError({ error_details: "404 not found", error_category: "" })).toContain("Artifact transfer");
+    const log = "TUNNEL fd00::1 59538\nRSD CONNECTED os=27.4\nClose the app on the TV.";
+    expect(friendlyJobError({ error_details: log, error_category: "install_failed" })).toBe("Install failed: Close the app on the TV.");
     expect(friendlyJobError({ error_details: "boom", error_category: "other" })).toContain("boom");
   });
 });

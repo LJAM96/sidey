@@ -127,6 +127,46 @@ def build_verification(expected_bundle, observed, info):
     return result
 
 
+class InstallWaiting(Exception):
+    """The Apple TV accepted the app but has not installed it."""
+
+
+async def run_install(start, notice_after=45, give_up_after=600):
+    """Await ``start(handler)``, an install that reports progress to handler.
+
+    tvOS does not replace an app that is in use: it holds the update, silently,
+    until the app is closed. Say so, and stop waiting eventually so one open
+    app cannot block other jobs. The TV may still finish the install later.
+    """
+    loop = asyncio.get_running_loop()
+    last = loop.time()
+
+    def progress(percent, *_):
+        nonlocal last
+        last = loop.time()
+        print(f"{percent}%", flush=True)
+
+    task = asyncio.ensure_future(start(progress))
+    noticed = False
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=min(5, notice_after))
+            if done:
+                return task.result()
+            idle = loop.time() - last
+            if idle >= give_up_after:
+                raise InstallWaiting(
+                    "The Apple TV is waiting to install this app. If the app is open on the TV, close it and try again."
+                )
+            if idle >= notice_after and not noticed:
+                noticed = True
+                print("Waiting for the Apple TV. If the app is open there, close it.", flush=True)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=10)
+
+
 async def main():
     # Imported lazily so the pure verification helpers above stay testable
     # without pymobiledevice3 installed.
@@ -173,14 +213,11 @@ async def main():
 
     proxy = InstallationProxyService(lockdown=rsd)
 
-    def prog(p, s, **kw):
-        print(f"{p}% {s}", flush=True)
-
     if args.refresh:
-        await proxy.upgrade(Path(args.ipa), handler=prog)
+        await run_install(lambda handler: proxy.upgrade(Path(args.ipa), handler=handler))
         print("REFRESH COMPLETE", flush=True)
     else:
-        await proxy.install_from_local(Path(args.ipa), handler=prog)
+        await run_install(lambda handler: proxy.install_from_local(Path(args.ipa), handler=handler))
         print("INSTALL COMPLETE", flush=True)
 
     # Verify the bundle is present on the device. A missing or unverifiable
@@ -203,6 +240,9 @@ async def main():
 if __name__ == "__main__":
     try:
         sys.exit(asyncio.run(main()))
+    except InstallWaiting as e:
+        print(e, flush=True)
+        sys.exit(1)
     except Exception as e:  # noqa: BLE001
         # One line: this is what the dashboard shows.
         print(f"Installing on the Apple TV failed: {type(e).__name__}: {e}", flush=True)

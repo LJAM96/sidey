@@ -209,7 +209,7 @@
           if (phase === "done-verified" || phase === "done-unverified") {
             if (pollTimer) clearInterval(pollTimer);
             pollTimer = null;
-            setStep(3, "done", mode === "livecontainer" ? `IPA transferred (${elapsed}s).` : "Installed on the device.");
+            setStep(3, "done", mode === "livecontainer" ? `IPA transferred (${elapsed}s).` : "Signed.");
             if (mode === "livecontainer") {
               setStep(4, "warn", "Now import it on the phone: LiveContainer → My Apps → ➕ → pick the .ipa in Documents.");
             } else if (phase === "done-verified") {
@@ -222,6 +222,11 @@
             return;
           }
           const active = phase === "install-running" ? install : sign;
+          if (phase === "install-running") {
+            setStep(3, "done", "Signed.");
+            setStep(4, "active", `Installing… ${elapsed}s elapsed. If the app is open on the device, close it.`);
+            return;
+          }
           const progress = `Working… attempt ${active?.attempt ?? "?"}, ${elapsed}s elapsed`;
           setStep(
             3,
