@@ -161,13 +161,13 @@
         job_id?: string;
       };
       setStep(2, "done");
-      setStep(3, "active", "Contacting the phone…");
+      setStep(3, "active", "Starting…");
 
       const device = devices.find((d) => d.id === deviceId);
       const seen = humanAge(device?.last_connected_at);
       const preWarn =
         seen && seen !== "just now"
-          ? `⚠️ Phone last seen ${seen} — if this stalls, unlock it and ensure Tailscale is connected.`
+          ? `⚠️ Device last seen ${seen}. If this stalls, wake it and check that Tailscale is connected.`
           : null;
       if (preWarn) setStep(3, "warn", preWarn);
 
@@ -200,7 +200,9 @@
             if (pollTimer) clearInterval(pollTimer);
             pollTimer = null;
             const failedJob = phase === "sign-failed" ? sign : install;
-            setStep(3, "failed", failedJob ? friendlyJobError(failedJob) : "Job failed.");
+            const failedStep = phase === "sign-failed" || mode === "livecontainer" ? 3 : 4;
+            if (failedStep === 4) setStep(3, "done", "Signed.");
+            setStep(failedStep, "failed", failedJob ? friendlyJobError(failedJob) : "Job failed.");
             running = false;
             return;
           }

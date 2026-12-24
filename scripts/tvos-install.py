@@ -136,6 +136,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, help="signed IPA to install")
     parser.add_argument("--bundle-identifier", default="", help="expected bundle id (default: read from the IPA)")
+    parser.add_argument("--udid", default="", help="refuse to install on any other device")
     parser.add_argument("--endpoint-file", default="/run/sidey/tvs-endpoint", help="RSD endpoint file written by tvos-tunnel.py")
     parser.add_argument("--refresh", action="store_true", help="upgrade an existing install (Upgrade command) instead of Install")
     args = parser.parse_args()
@@ -162,6 +163,11 @@ async def main():
 
     rsd = RemoteServiceDiscoveryService((host, port))
     await rsd.connect()
+    # Checked on this connection: after a separate client (wireless probe)
+    # connects and leaves, tvOS refuses the next client's service ports.
+    if args.udid and rsd.udid != args.udid:
+        print("The connected Apple TV is not the one this app was signed for. Pair it again.", flush=True)
+        return 1
     os_version = rsd.peer_info.get("Properties", {}).get("OSVersion", "?")
     print(f"RSD CONNECTED os={os_version}", flush=True)
 
@@ -198,7 +204,6 @@ if __name__ == "__main__":
     try:
         sys.exit(asyncio.run(main()))
     except Exception as e:  # noqa: BLE001
-        import traceback
-
-        traceback.print_exc()
+        # One line: this is what the dashboard shows.
+        print(f"Installing on the Apple TV failed: {type(e).__name__}: {e}", flush=True)
         sys.exit(1)
