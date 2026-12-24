@@ -2,7 +2,8 @@
  * Device pairing write flows, ported from the legacy dashboard:
  *   POST /api/v1/admin/devices                       (manual register)
  *   GET  /api/v1/admin/tvos/pairing/devices          (Apple TV discovery)
- *   POST /api/v1/admin/tvos/pairing                  (Apple TV PIN pairing)
+ *   POST /api/v1/admin/tvos/pairing/start            (Apple TV shows a PIN)
+ *   POST /api/v1/admin/tvos/pairing                  (finish with that PIN)
  *   POST /api/v1/admin/pairing-codes                 (iOS companion code)
  *   GET  /api/v1/admin/device-tokens                 (companion tokens)
  *   DELETE /api/v1/admin/device-tokens/{id}          (revoke token)
@@ -36,60 +37,14 @@ function jsonInit(body: unknown): RequestInit {
 export interface TvosDiscovered {
   name?: string;
   addresses?: string[];
-  port?: number;
-  identifier?: string;
 }
 
 export function validateTvosPin(pin: string): boolean {
   return /^\d{6}$/.test(pin.trim());
 }
 
-export type TvosPairInput = {
-  address: string;
-  port: number;
-  pin: string;
-  identifier: string;
-  name: string;
-  model: string;
-};
-
-export type TvosPairPayload = {
-  address: string;
-  port: number;
-  pin: string;
-  identifier: string;
-  name: string;
-  model: string;
-};
-
-/** Validate + normalize form state into the pairing request body. */
-export function buildTvosPairPayload(
-  input: TvosPairInput,
-): { ok: true; payload: TvosPairPayload } | { ok: false; error: string } {
-  const address = input.address.trim();
-  if (!address) return { ok: false, error: "Enter the Apple TV address." };
-  const port = Number(input.port) || 49152;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, error: "Port must be between 1 and 65535." };
-  }
-  if (!validateTvosPin(input.pin)) {
-    return { ok: false, error: "Enter the 6-digit PIN shown on the TV." };
-  }
-  return {
-    ok: true,
-    payload: {
-      address,
-      port,
-      pin: input.pin.trim(),
-      identifier: input.identifier.trim(),
-      name: input.name.trim(),
-      model: input.model.trim(),
-    },
-  };
-}
-
 export function discoveredLabel(dev: TvosDiscovered): string {
-  return `${dev.name || "Apple TV"} (${dev.addresses?.[0] || "no address"}:${dev.port ?? 49152})`;
+  return `${dev.name || "Apple TV"} (${dev.addresses?.[0] || "no address"})`;
 }
 
 export async function discoverTvos(
@@ -101,13 +56,33 @@ export async function discoverTvos(
   return body.devices ?? [];
 }
 
-export async function pairTvos(
-  payload: TvosPairPayload,
+/** Either the TV is showing a PIN for `session`, or it is paired. */
+export interface TvosPairResult {
+  status: "pin_required" | "paired";
+  session?: string;
+  device_name?: string;
+}
+
+/** Contact the TV. It shows its PIN only after this. */
+export async function startTvosPairing(
+  address: string,
   fetcher: Fetcher = defaultFetch,
-): Promise<{ identifier?: string; device_name?: string }> {
-  const res = await fetcher("/api/v1/admin/tvos/pairing", jsonInit(payload));
+): Promise<TvosPairResult> {
+  if (!address.trim()) throw new Error("Enter the Apple TV address.");
+  const res = await fetcher("/api/v1/admin/tvos/pairing/start", jsonInit({ address: address.trim() }));
   if (!res.ok) throw new Error(await errorMessage(res));
-  return (await res.json()) as { identifier?: string; device_name?: string };
+  return (await res.json()) as TvosPairResult;
+}
+
+export async function finishTvosPairing(
+  session: string,
+  pin: string,
+  fetcher: Fetcher = defaultFetch,
+): Promise<TvosPairResult> {
+  if (!validateTvosPin(pin)) throw new Error("Enter the 6-digit PIN shown on the TV.");
+  const res = await fetcher("/api/v1/admin/tvos/pairing", jsonInit({ session, pin: pin.trim() }));
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as TvosPairResult;
 }
 
 // --- Manual device registration -------------------------------------------

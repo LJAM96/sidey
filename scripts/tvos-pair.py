@@ -1,159 +1,250 @@
 #!/usr/bin/env python3
-"""Host-side Apple TV RemotePairing PIN pairing service.
+"""Pair an Apple TV with this host over the network.
 
 Runs as root on the Sidey host and answers newline-delimited JSON requests on
 a private Unix socket. The control plane calls it from the dashboard.
 
-Requests:
   {"op":"discover"}
-  {"op":"pair","address":"192.168.1.12","port":49152,"pin":"123456","identifier":""}
+  {"op":"start","address":"100.64.0.9"}      the TV shows a PIN
+  {"op":"finish","session":"…","pin":"123456"}
 
-Discovery uses Bonjour and only works when this host shares a LAN with the
-Apple TV. Manual pairing needs only the TV's address and the PIN shown in
-Settings -> Remotes and Devices -> Remote App and Devices; the RemotePairing
-identifier is learned from the device handshake. The resulting pair record is
-stored with the other pymobiledevice3 pairing records on this host.
+Pairing takes two requests because the TV shows its PIN only after a host has
+connected and asked to pair; the connection stays open while the user reads it.
+
+A successful pairing is then used: Sidey opens a tunnel with it, which proves
+installs will work and yields the UDID Apple needs for provisioning.
 """
 
 import argparse
 import asyncio
-import builtins
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import queue
+import re
 import socketserver
+import subprocess
 import sys
+import threading
+import uuid
 
-from pymobiledevice3.pair_records import get_remote_pairing_record_filename
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pairing_ports import DEFAULT_PORT, find_service_port  # noqa: E402
 
 DEFAULT_SOCKET = "/run/sidey/tvos-pairing.sock"
-DEFAULT_PORT = 49152
-DISCOVERY_TIMEOUT = 6.0
-PAIR_TIMEOUT = 90.0
+PIN_TIMEOUT = 180
+STEP_TIMEOUT = 100
+
+NOT_REACHABLE = (
+    "No Apple TV is ready to pair at {address}. On the TV, open Settings → Remotes and Devices → "
+    "Remote App and Devices and keep that screen open. Check the address too: the Sidey host must be able to reach it."
+)
 
 
 class PairingFailure(Exception):
     """An error that is safe to show in the dashboard."""
 
 
-def record_path(identifier):
-    from pymobiledevice3.pair_records import create_pairing_records_cache_folder
+def record_name(address):
+    """Name of the pairing record. The TV gives no identifier while pairing, so
+    use the address: pairing the same TV again then replaces its record."""
+    return "tvos-" + re.sub(r"[^0-9A-Za-z]+", "-", address).strip("-")
 
-    return create_pairing_records_cache_folder() / f"{get_remote_pairing_record_filename(identifier)}.plist"
+
+def tailscale_tvs(status):
+    """Apple TVs that are online in `tailscale status --json` output."""
+    return [
+        {"name": peer.get("HostName") or "Apple TV", "addresses": peer.get("TailscaleIPs") or []}
+        for peer in (status.get("Peer") or {}).values()
+        if peer.get("OS") == "tvOS" and peer.get("Online") and peer.get("TailscaleIPs")
+    ]
 
 
-async def discover(request):
+async def discover(_request):
+    devices = []
+    try:
+        output = subprocess.run(
+            ["tailscale", "status", "--json"], capture_output=True, timeout=5, check=True
+        ).stdout
+        devices += tailscale_tvs(json.loads(output))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass  # Tailscale is optional; Bonjour covers a shared LAN.
     try:
         from pymobiledevice3.bonjour import browse_remotepairing_manual_pairing
-    except ImportError as exc:
-        raise PairingFailure("Bonjour discovery is unavailable on this host; enter the Apple TV address manually.") from exc
+
+        for answer in await asyncio.wait_for(browse_remotepairing_manual_pairing(), 6):
+            addresses = [a.full_ip for a in answer.addresses if a.full_ip and ":" not in a.full_ip]
+            if addresses:
+                devices.append({"name": (answer.properties or {}).get("name") or "Apple TV", "addresses": addresses})
+    except Exception as exc:  # a host may be unable to use mDNS at all
+        print(f"Sidey tvOS pairing: Bonjour unavailable ({type(exc).__name__})", file=sys.stderr, flush=True)
+    return {"devices": devices}
+
+
+async def identify(name, address):
+    """Use the new pairing to connect, and read what the TV is."""
+    from pymobiledevice3.remote.common import TunnelProtocol
+    from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+    from pymobiledevice3.remote.tunnel_service import RemotePairingTunnelService, start_tunnel_over_remotepairing
+
+    port = await find_service_port(address, "allowsIncomingTunnelConnections", (DEFAULT_PORT,))
+    if port is None:
+        raise PairingFailure("The Apple TV is paired, but it does not accept connections for installing apps. Restart the TV and try again.")
+    service = RemotePairingTunnelService(name, address, port, connect_timeout=15)
     try:
-        answers = await asyncio.wait_for(
-            browse_remotepairing_manual_pairing(), timeout=request.get("timeout", DISCOVERY_TIMEOUT)
-        )
-    except OSError as exc:
-        raise PairingFailure(
-            f"mDNS is unavailable on this host ({exc}). Enter the Apple TV address and port manually."
-        ) from exc
-    except asyncio.TimeoutError as exc:
-        raise PairingFailure("No Apple TV answered the Bonjour browse. Enter its address and port manually.") from exc
-
-    devices = {}
-    for answer in answers:
-        properties = answer.properties or {}
-        identifier = properties.get("identifier", "")
-        name = properties.get("name", "") or answer.host or identifier
-        device = devices.setdefault(
-            identifier,
-            {"name": name, "identifier": identifier, "port": answer.port, "addresses": []},
-        )
-        for address in answer.addresses:
-            value = address.full_ip
-            if value and value not in device["addresses"]:
-                device["addresses"].append(value)
-    return {"devices": list(devices.values())}
-
-
-async def pair(request):
-    address = str(request.get("address", "")).strip()
-    if not address:
-        raise PairingFailure("Enter the Apple TV address.")
-    try:
-        port = int(request.get("port", DEFAULT_PORT))
-    except (TypeError, ValueError) as exc:
-        raise PairingFailure("Invalid RemotePairing port.") from exc
-    if not 1 <= port <= 65535:
-        raise PairingFailure("Invalid RemotePairing port.")
-    pin = str(request.get("pin", "")).strip()
-    if len(pin) != 6 or not pin.isdigit():
-        raise PairingFailure("Enter the 6-digit PIN shown on the Apple TV.")
-
-    try:
-        from pymobiledevice3.exceptions import RemotePairingCompletedError
-        from pymobiledevice3.remote.tunnel_service import RemotePairingManualPairingService
-    except ImportError as exc:
-        raise PairingFailure("Manual pairing is not available in the installed pymobiledevice3 version.") from exc
-
-    class DashboardManualPairingService(RemotePairingManualPairingService):
-        """Use the identifier learned from the handshake for the pair record."""
-
-        @property
-        def remote_identifier(self):
-            if self.handshake_info:
-                return self.handshake_info["peerDeviceInfo"]["identifier"]
-            return self._remote_identifier
-
-    service = DashboardManualPairingService(str(request.get("identifier") or "sidey-tvos"), address, port)
-    original_input = builtins.input
-
-    def pinned_input(prompt=""):
-        # pmd3 asks for the PIN with input("Enter PIN: ") when the device model
-        # is tvOS/visionOS. Supply the dashboard value without blocking.
-        if "pin" in str(prompt).lower():
-            return pin
-        raise PairingFailure("The device asked for unexpected input during pairing.")
-
-    builtins.input = pinned_input
-    try:
-        await service.open_stream()
-        async with service:
+        await service.connect(autopair=False)
+        async with start_tunnel_over_remotepairing(service, protocol=TunnelProtocol.TCP) as tunnel:
+            rsd = RemoteServiceDiscoveryService((tunnel.address, tunnel.port))
+            await rsd.connect()
             try:
-                await asyncio.wait_for(service.connect(autopair=True), timeout=PAIR_TIMEOUT)
-            except RemotePairingCompletedError:
-                # The device closes the connection after saving the record.
-                pass
-    except PairingFailure:
-        raise
-    except Exception as exc:
-        raise PairingFailure(f"Pairing failed: {type(exc).__name__}: {exc}") from exc
+                properties = rsd.peer_info.get("Properties", {})
+                return {
+                    "udid": rsd.udid,
+                    "model": rsd.product_type,
+                    "os_version": properties.get("OSVersion", ""),
+                    "port": port,
+                }
+            finally:
+                await rsd.close()
     finally:
-        builtins.input = original_input
         await service.close()
 
-    identifier = service.remote_identifier or str(request.get("identifier") or "")
-    path = record_path(identifier)
-    if not path.is_file():
-        raise PairingFailure("The Apple TV accepted pairing but no pairing record was saved on this host.")
-    return {
-        "identifier": identifier,
-        "record": str(path),
-        "name": str(request.get("name") or ""),
-        "paired_at": datetime.now(timezone.utc).isoformat(),
-    }
+
+class Session(threading.Thread):
+    """One pairing attempt, holding its connection open across two requests."""
+
+    def __init__(self, address, port=None):
+        super().__init__(daemon=True)
+        self.id = uuid.uuid4().hex
+        self.address = address
+        self.port = port
+        self.pins = queue.Queue()
+        self.events = queue.Queue()
+
+    def run(self):
+        try:
+            self.events.put(("paired", asyncio.run(asyncio.wait_for(self.pair(), PIN_TIMEOUT + STEP_TIMEOUT))))
+        except PairingFailure as exc:
+            self.events.put(("failed", str(exc)))
+        except Exception as exc:
+            print(f"Sidey tvOS pairing error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            self.events.put(("failed", f"The Apple TV ended pairing ({type(exc).__name__}). Start again."))
+
+    def ask_pin(self, _prompt=""):
+        self.events.put(("pin", None))
+        try:
+            pin = self.pins.get(timeout=PIN_TIMEOUT)
+        except queue.Empty:
+            pin = None
+        if pin is None:
+            raise PairingFailure("No PIN was entered in time. Start again.")
+        return pin
+
+    def next_event(self):
+        try:
+            return self.events.get(timeout=STEP_TIMEOUT)
+        except queue.Empty:
+            raise PairingFailure("The Apple TV stopped responding. Start again.") from None
+
+    async def pair(self):
+        from pymobiledevice3.exceptions import PairingError
+        from pymobiledevice3.remote import tunnel_service
+
+        name = record_name(self.address)
+        first = (self.port,) if self.port else ()
+        port = await find_service_port(self.address, "allowsPairSetup", first)
+        if port is None:
+            raise PairingFailure(NOT_REACHABLE.format(address=self.address))
+
+        # The library reads the PIN with input(). Give it ours; pairing runs in
+        # one session at a time, and nothing else in this process uses input().
+        tunnel_service.input = self.ask_pin
+        service = tunnel_service.RemotePairingManualPairingService(name, self.address, port, connect_timeout=15)
+        # Same steps as the library's connect(autopair=True), which reports
+        # success by raising. The library version is pinned by requirements.lock.
+        try:
+            await service.open_stream()
+            await service._attempt_pair_verify()
+            tv_name = service.handshake_info.get("peerDeviceInfo", {}).get("name") or "Apple TV"
+            if not await service._validate_pairing():
+                await service._pair()
+        except PairingError as exc:
+            print(f"Sidey tvOS pairing refused: {exc}", file=sys.stderr, flush=True)
+            raise PairingFailure("The Apple TV did not accept the PIN. Start again to get a new one.") from exc
+        finally:
+            await service.close()
+        try:
+            details = await identify(name, self.address)
+        except PairingFailure:
+            raise
+        except Exception as exc:
+            print(f"Sidey tvOS tunnel error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            raise PairingFailure(
+                "The Apple TV accepted the PIN, but Sidey could not open a connection for installing apps. "
+                "Keep the TV on and start again; it may not ask for a PIN."
+            ) from exc
+        return {"name": tv_name, "address": self.address, "identifier": name, **details}
 
 
-async def handle(request):
+_lock = threading.Lock()
+_session = None
+
+
+def begin(session):
+    """Make this the only session, ending one that is still waiting."""
+    global _session
+    with _lock:
+        previous, _session = _session, session
+        if previous is not None and previous.is_alive():
+            previous.pins.put(None)
+            previous.join(timeout=10)
+        session.start()
+
+
+def outcome(session):
+    kind, value = session.next_event()
+    if kind == "failed":
+        raise PairingFailure(value)
+    if kind == "pin":
+        return {"session": session.id, "needs_pin": True}
+    return {"needs_pin": False, "device": value}
+
+
+def start(request):
+    address = str(request.get("address") or "").strip()
+    if not address:
+        raise PairingFailure("Enter the Apple TV address.")
+    port = request.get("port") or None
+    if port is not None and not (isinstance(port, int) and 1 <= port <= 65535):
+        raise PairingFailure("Invalid port.")
+    session = Session(address, port)
+    begin(session)
+    return outcome(session)
+
+
+def finish(request):
+    pin = str(request.get("pin") or "").strip()
+    if len(pin) != 6 or not pin.isdigit():
+        raise PairingFailure("Enter the 6-digit PIN shown on the Apple TV.")
+    session = _session
+    if session is None or session.id != request.get("session") or not session.is_alive():
+        raise PairingFailure("This pairing has ended. Start again to get a new PIN.")
+    session.pins.put(pin)
+    return outcome(session)
+
+
+def handle(request):
     if not isinstance(request, dict):
         raise PairingFailure("Invalid request.")
     op = request.get("op")
     if op == "ping":
-        return {"ok": True}
+        return {}
     if op == "discover":
-        return await discover(request)
-    if op == "pair":
-        result = await pair(request)
-        return {"ok": True, **result}
+        return asyncio.run(discover(request))
+    if op == "start":
+        return start(request)
+    if op == "finish":
+        return finish(request)
     raise PairingFailure(f"Unknown operation: {op}")
 
 
@@ -163,15 +254,14 @@ class Handler(socketserver.StreamRequestHandler):
             line = self.rfile.readline(1024 * 128)
             if not line:
                 return
-            request = json.loads(line)
-            response = asyncio.run(handle(request))
+            response = {"ok": True, **handle(json.loads(line))}
         except PairingFailure as exc:
             response = {"ok": False, "error": str(exc)}
         except json.JSONDecodeError:
             response = {"ok": False, "error": "Invalid JSON request."}
         except Exception as exc:
             print(f"Sidey tvOS pairing error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            response = {"ok": False, "error": f"Pairing failed: {type(exc).__name__}: {exc}"}
+            response = {"ok": False, "error": f"Pairing failed: {type(exc).__name__}"}
         self.wfile.write((json.dumps(response) + "\n").encode())
 
 

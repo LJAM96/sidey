@@ -12,7 +12,7 @@ current physical-device evidence (install + unattended renewal).
 |---|---|---|---|
 | iPhone | Device service (Python) driving the Rust wireless installer (`pymobiledevice3` RSD tunnel) | USB onboarding, then wireless debugging | Beta — automated tests pass; full live renewal cycle not yet proven |
 | iPad | Same device service as iPhone | USB onboarding, then wireless debugging | Beta — same evidence as iPhone; no separate iPad-specific proof yet |
-| Apple TV | Device service (Python) + `scripts/tvos-install.sh` (plumesign + Python InstallationProxy), gated by `SIDEY_ENABLE_TVOS=1` | Dashboard PIN pairing, then RemotePairing RSD tunnel over the local network | **Experimental** — scheduled-refresh dispatch is integration-tested, but no physical-device renewal evidence yet. Do not rely on it unattended. |
+| Apple TV | Device service (Python) + the signing worker + `scripts/tvos-install.sh` | Dashboard PIN pairing, then RemotePairing RSD tunnel over the LAN or a tailnet | **Experimental** — scheduled-refresh dispatch is integration-tested, but no physical-device renewal evidence yet. Do not rely on it unattended. |
 
 ## 2. Operating system coverage
 

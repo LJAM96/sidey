@@ -19,13 +19,14 @@ MISSING but exited 0, so the dashboard showed a successful install for an
 app that was not on the device.)
 
 Usage:
-  tvos-install.py --ipa PATH --bundle-identifier BUNDLE_ID
+  tvos-install.py --ipa PATH [--bundle-identifier BUNDLE_ID]
                   [--endpoint-file /run/sidey/tvs-endpoint]
 """
 
 import argparse
 import asyncio
 import plistlib
+import re
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -65,16 +66,15 @@ def read_ipa_info(ipa_path):
     info = {"bundle_identifier": "", "version": "", "build": "", "profile_expiry_at": None}
     with zipfile.ZipFile(ipa_path) as z:
         names = z.namelist()
-        plist_name = next(
-            (n for n in names if n.endswith(".app/Info.plist") or n.endswith("/Info.plist")),
-            None,
-        )
+        # Only the app itself: frameworks and extensions have an Info.plist too.
+        app = next((m.group(0) for m in (re.match(r"Payload/[^/]+\.app/", n) for n in names) if m), None)
+        plist_name = f"{app}Info.plist" if f"{app}Info.plist" in names else None
         if plist_name:
             doc = plistlib.loads(z.read(plist_name))
             info["bundle_identifier"] = doc.get("CFBundleIdentifier", "") or ""
             info["version"] = str(doc.get("CFBundleShortVersionString", "") or "")
             info["build"] = str(doc.get("CFBundleVersion", "") or doc.get("CFBundleDisplayVersion", "") or "")
-        provision_name = next((n for n in names if n.endswith("embedded.mobileprovision")), None)
+        provision_name = f"{app}embedded.mobileprovision" if f"{app}embedded.mobileprovision" in names else None
         if provision_name:
             info["profile_expiry_at"] = profile_expiry_from_mobileprovision(z.read(provision_name))
     return info
@@ -135,7 +135,7 @@ async def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, help="signed IPA to install")
-    parser.add_argument("--bundle-identifier", required=True, help="bundle id of the IPA (for post-install verify)")
+    parser.add_argument("--bundle-identifier", default="", help="expected bundle id (default: read from the IPA)")
     parser.add_argument("--endpoint-file", default="/run/sidey/tvs-endpoint", help="RSD endpoint file written by tvos-tunnel.py")
     parser.add_argument("--refresh", action="store_true", help="upgrade an existing install (Upgrade command) instead of Install")
     args = parser.parse_args()
@@ -144,6 +144,10 @@ async def main():
         info = read_ipa_info(args.ipa)
     except Exception as exc:  # noqa: BLE001
         print(f"could not read signed IPA metadata: {exc}", flush=True)
+        return 1
+    args.bundle_identifier = args.bundle_identifier or info["bundle_identifier"]
+    if not args.bundle_identifier:
+        print("the IPA has no bundle identifier", flush=True)
         return 1
     if info["bundle_identifier"] and info["bundle_identifier"] != args.bundle_identifier:
         print(

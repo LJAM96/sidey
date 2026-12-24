@@ -84,7 +84,6 @@ INSTALLED_APPS_SCRIPT = os.environ.get(
 RSD_ENDPOINT_FILE = os.environ.get("SIDEY_RSD_ENDPOINT_FILE", "/run/sidey/rsd-endpoint")
 PAIRING_MARKER = Path(os.environ.get("SIDEY_PAIRING_MARKER", "/run/sidey/pairing-active"))
 WIRELESS_BIN = os.environ.get("SIDEY_WIRELESS_BIN", str(REPO_DIR / "third_party/isideload/target/release/wireless"))
-ENABLE_TVOS = os.environ.get("SIDEY_ENABLE_TVOS") == "1"
 
 
 def log(msg):
@@ -406,7 +405,7 @@ def build_inventory(cp):
             "udid": DEVICE_UDID, "platform": "ios", "device_name": DEVICE_NAME,
             "model": "", "os_version": "", "pairing_status": "paired",
         })
-    if ENABLE_TVOS and TVOS_UDID:
+    if TVOS_UDID:
         devices.append({
             "udid": TVOS_UDID, "platform": "tvos", "device_name": TVOS_NAME,
             "model": "Apple TV", "os_version": "", "pairing_status": "paired",
@@ -461,7 +460,7 @@ def _wrapper_for(platform_name, wrapper, ipa, udid, ip, port, job_type="", param
         env["DEVICE_UDID"] = udid
         env["DEVICE_IDENTIFIER"] = (params or {}).get("device_identifier") or os.environ.get("SIDEY_TVOS_PAIRING_ID") or udid
         env["DEVICE_IP"] = ip
-        env["DEVICE_PORT"] = port or TVOS_PORT
+        env["DEVICE_PORT"] = str(port or TVOS_PORT)
     else:
         env["DEVICE_UDID"] = udid or DEVICE_UDID
         env["DEVICE_IP"] = ip or DEVICE_IP
@@ -578,7 +577,7 @@ def _await_sign(cp, sign_id, deadline):
     return "", ("other", "timed out waiting for the signing worker")
 
 
-def _run_refresh_ios(cp, job, cache_dir):
+def _run_refresh(cp, job, cache_dir):
     """Refresh parent coordination: sign child, then install child.
 
     The sign step runs in the signing worker (this host must never see Apple
@@ -590,9 +589,10 @@ def _run_refresh_ios(cp, job, cache_dir):
     job_id = job["id"]
     platform_name, udid, ip, port, params = _job_target(job)
     source_id = params.get("source_artifact_id") or params.get("artifact_id") or ""
-    log(f"job {job_id}: starting refresh orchestration (ios udid={udid or '?'})")
+    log(f"job {job_id}: starting refresh orchestration ({platform_name} udid={udid or '?'})")
     cp.update(job_id, "in_progress", progress=0)
-    if not ios_tunnel_reachable(udid):
+    # An Apple TV tunnel is opened by the installer, once there is an app to send.
+    if platform_name != "tvos" and not ios_tunnel_reachable(udid):
         _fail_refresh(cp, job_id, "install", "", "rsd_unavailable",
                       "Device is offline or needs pairing. Check the wireless tunnel.")
         return
@@ -679,14 +679,15 @@ def _run_refresh_ios(cp, job, cache_dir):
         log(f"job {job_id}: install job {install_id}")
 
         # 4. Install-only: the derivative is already signed.
-        if not _wait_for_rsd_endpoint(120):
+        if platform_name != "tvos" and not _wait_for_rsd_endpoint(120):
             _fail_install(cp, install_id, "rsd_unavailable",
                           "RSD tunnel is not up (check sidey-wireless-tunnel.service)")
             _fail_refresh(cp, job_id, "install", install_id, "rsd_unavailable",
                           "RSD tunnel is not up (check sidey-wireless-tunnel.service)")
             return
         ipa = _download_ipa(cp, cache_dir, signed_id)
-        cmd, env = _wrapper_for(platform_name, IOS_INSTALL_WRAPPER,
+        cmd, env = _wrapper_for(platform_name,
+                                TVOS_INSTALL_WRAPPER if platform_name == "tvos" else IOS_INSTALL_WRAPPER,
                                 ipa, udid, ip, port, "install", params)
         # The parent and install child both need live leases until completion.
         rc, captured, duration, timed_out = _run_wrapper(cp, install_id, cmd, env)
@@ -788,7 +789,7 @@ def run_intent(cp, job, cache_dir):
     # uninstall is tvOS-only today (tvos-uninstall.sh); iOS has no
     # uninstaller wrapper yet.
     if job_type == "uninstall":
-        if platform_name != "tvos" or not ENABLE_TVOS:
+        if platform_name != "tvos":
             cp.update(job_id, "failed", error_category="unsupported_job_type",
                       error_details="uninstall is not implemented for ios yet")
             return
@@ -798,16 +799,16 @@ def run_intent(cp, job, cache_dir):
         _report(cp, job_id, rc, captured, duration, timed_out, require_verified=False)
         return
 
-    if platform_name != "tvos" and job_type == "refresh":
+    if job_type == "refresh":
         if cp.remote:
             cp.update(job_id, "failed", error_category="unsupported_job_type",
                       error_details="Scheduled refresh requires the same-host device service.")
         else:
-            _run_refresh_ios(cp, job, cache_dir)
+            _run_refresh(cp, job, cache_dir)
         return
-    if platform_name == "tvos" and (not ENABLE_TVOS or job_type == "verify"):
+    if platform_name == "tvos" and job_type == "verify":
         cp.update(job_id, "failed", error_category="unsupported_job_type",
-                  error_details="Apple TV install and refresh require the experimental tvOS configuration.")
+                  error_details="Checking an installed app is not available for Apple TV yet.")
         return
 
     log(f"job {job_id}: starting {job_type} ({platform_name} udid={udid or '?'})")

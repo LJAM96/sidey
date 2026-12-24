@@ -3,18 +3,20 @@
   import UsbPairingPanel from "./UsbPairingPanel.svelte";
   import {
     buildPairingPayload,
-    buildTvosPairPayload,
     createDevice,
     createPairingCode,
     discoveredLabel,
     discoverTvos,
     listDeviceTokens,
-    pairTvos,
+    finishTvosPairing,
     revokeDeviceToken,
+    startTvosPairing,
     validateManualDevice,
+    validateTvosPin,
     type DeviceToken,
     type TokenScope,
     type TvosDiscovered,
+    type TvosPairResult,
   } from "../lib/pairing";
   import { renderQr } from "../lib/qr";
 
@@ -24,64 +26,58 @@
 
   // --- Apple TV PIN pairing ---
   let discovered = $state<TvosDiscovered[]>([]);
-  let selected = $state("");
   let tvAddress = $state("");
-  let tvPort = $state(49152);
-  let tvIdentifier = $state("");
-  let tvName = $state("");
-  let tvModel = $state("");
+  let tvSession = $state<string | null>(null);
   let tvPin = $state("");
   let tvBusy = $state(false);
+  let tvMessage = $state<string | null>(null);
 
-  async function discover() {
+  async function tvStep(progress: string, step: () => Promise<void>) {
     tvBusy = true;
-    message = null;
+    tvMessage = progress;
     try {
-      discovered = await discoverTvos();
-      message = discovered.length
-        ? `Found ${discovered.length} Apple TV(s). Choose one or enter the address manually.`
-        : "No Apple TVs found. Enter the address and port manually.";
+      await step();
     } catch (e) {
-      fail(e);
+      tvSession = null;
+      tvMessage = e instanceof Error ? e.message : String(e);
     } finally {
       tvBusy = false;
     }
   }
 
-  function applyDiscovered() {
-    const dev = discovered[Number(selected)];
-    if (!dev) return;
-    tvAddress = dev.addresses?.[0] ?? "";
-    tvPort = dev.port ?? 49152;
-    tvIdentifier = dev.identifier ?? "";
-    if (!tvName) tvName = dev.name ?? "";
-  }
-
-  async function pairTv() {
-    const built = buildTvosPairPayload({
-      address: tvAddress,
-      port: tvPort,
-      pin: tvPin,
-      identifier: tvIdentifier,
-      name: tvName,
-      model: tvModel,
+  const discover = () =>
+    tvStep("Looking for Apple TVs…", async () => {
+      discovered = await discoverTvos();
+      if (discovered.length && !tvAddress) tvAddress = discovered[0].addresses?.[0] ?? "";
+      tvMessage = discovered.length ? null : "No Apple TV found. Enter its address below.";
     });
-    if (!built.ok) {
-      message = built.error;
+
+  function showTvResult(result: TvosPairResult) {
+    tvPin = "";
+    if (result.status === "pin_required" && result.session) {
+      tvSession = result.session;
+      tvMessage = "Your Apple TV is showing a PIN. Enter it here within 3 minutes.";
       return;
     }
-    tvBusy = true;
-    message = null;
-    try {
-      const body = await pairTvos(built.payload);
-      message = `Paired ${body.identifier ?? body.device_name ?? "Apple TV"}. The device is ready for installs.`;
-      tvPin = "";
-      onChanged();
-    } catch (e) {
-      fail(e);
-    } finally {
-      tvBusy = false;
+    tvSession = null;
+    tvMessage = `${result.device_name || "Apple TV"} is paired and ready for apps.`;
+    onChanged();
+  }
+
+  const connectTv = () =>
+    tvStep("Contacting the Apple TV. This can take a minute…", async () =>
+      showTvResult(await startTvosPairing(tvAddress)));
+
+  function sendTvPin() {
+    if (!tvSession) return;
+    // Checked here so a typo does not end the session.
+    if (!validateTvosPin(tvPin)) {
+      tvMessage = "The PIN has 6 digits.";
+      return;
     }
+    const session = tvSession;
+    void tvStep("Pairing and testing the connection…", async () =>
+      showTvResult(await finishTvosPairing(session, tvPin)));
   }
 
   // --- Manual device registration ---
@@ -171,35 +167,47 @@
 
   <h3>Apple TV (PIN pairing)</h3>
   <p class="muted">
-    Put the TV in pairing mode (Settings → Remotes and Devices → Remote App and Devices) and
-    enter the PIN it shows. The Sidey host must reach the TV’s address.
+    On the TV, open Settings → Remotes and Devices → Remote App and Devices and stay on that screen.
+    Then connect from here: the TV shows a PIN to enter below.
   </p>
-  <div class="row">
-    <button class="btn" disabled={tvBusy} onclick={() => void discover()}>Discover Apple TVs</button>
-    {#if discovered.length}
-      <select bind:value={selected} onchange={applyDiscovered} aria-label="Discovered Apple TVs">
-        <option value="">Choose a discovered Apple TV</option>
-        {#each discovered as dev, i (i)}
-          <option value={i}>{discoveredLabel(dev)}</option>
-        {/each}
-      </select>
-    {/if}
-  </div>
-  <form
-    class="grid"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void pairTv();
-    }}
-  >
-    <label>Address<input bind:value={tvAddress} placeholder="100.64.1.50" /></label>
-    <label>Port<input type="number" bind:value={tvPort} min="1" max="65535" /></label>
-    <label>Identifier<input bind:value={tvIdentifier} placeholder="(from discovery)" /></label>
-    <label>Name<input bind:value={tvName} placeholder="Living Room Apple TV" /></label>
-    <label>Model<input bind:value={tvModel} placeholder="Apple TV 4K" /></label>
-    <label>PIN (6 digits on TV)<input bind:value={tvPin} inputmode="numeric" maxlength="6" placeholder="123456" /></label>
-    <button class="btn-primary" type="submit" disabled={tvBusy}>{tvBusy ? "Working…" : "Pair Apple TV"}</button>
-  </form>
+  {#if tvSession}
+    <form
+      class="row"
+      onsubmit={(e) => {
+        e.preventDefault();
+        sendTvPin();
+      }}
+    >
+      <input
+        bind:value={tvPin}
+        inputmode="numeric"
+        autocomplete="off"
+        maxlength="6"
+        placeholder="6-digit PIN"
+        aria-label="PIN shown on the Apple TV"
+      />
+      <button class="btn-primary" type="submit" disabled={tvBusy}>{tvBusy ? "Pairing…" : "Pair"}</button>
+      <button class="btn" type="button" disabled={tvBusy} onclick={() => { tvSession = null; tvMessage = null; }}>Start again</button>
+    </form>
+  {:else}
+    <div class="row">
+      <button class="btn" disabled={tvBusy} onclick={() => void discover()}>Find Apple TVs</button>
+      {#each discovered as dev, i (i)}
+        <button class="btn" disabled={tvBusy} onclick={() => (tvAddress = dev.addresses?.[0] ?? "")}>{discoveredLabel(dev)}</button>
+      {/each}
+    </div>
+    <form
+      class="row"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void connectTv();
+      }}
+    >
+      <input bind:value={tvAddress} placeholder="Tailscale or local address" aria-label="Apple TV address" />
+      <button class="btn-primary" type="submit" disabled={tvBusy}>{tvBusy ? "Working…" : "Connect"}</button>
+    </form>
+  {/if}
+  {#if tvMessage}<p class="message" role="status">{tvMessage}</p>{/if}
 
   <h3>Register a device manually</h3>
   <form class="grid" onsubmit={registerDevice}>

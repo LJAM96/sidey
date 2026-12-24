@@ -170,3 +170,59 @@ async def scan_open_ports(
     for start in range(0, len(values), 512):
         await asyncio.gather(*(probe(port) for port in values[start:start + 512]))
     return sorted(found)
+
+
+async def _offers(address, port, option, timeout):
+    """Whether a port speaks RemotePairing and offers ``option``.
+
+    The handshake only asks the device to describe itself; it neither starts
+    pairing nor shows anything on its screen.
+    """
+    from pymobiledevice3.remote.tunnel_service import RemotePairingManualPairingService
+
+    service = RemotePairingManualPairingService("probe", address, port, connect_timeout=timeout)
+    try:
+        await service.open_stream()
+        await asyncio.wait_for(service._attempt_pair_verify(), timeout)
+        return bool((service.handshake_info or {}).get("deviceOptions", {}).get(option))
+    except Exception:
+        return False
+    finally:
+        await service.close()
+
+
+async def find_service_port(address, option, first=(), timeout=8):
+    """Find the port offering ``allowsPairSetup`` or ``allowsIncomingTunnelConnections``.
+
+    An Apple TV uses a different port for each, chosen by the TV, so neither
+    can be assumed. Returns None when no port offers it.
+    """
+    first = [port for port in dict.fromkeys(first) if _valid_port(port)]
+    for port in first:
+        if await _offers(address, port, option, timeout):
+            return port
+    if not await reachable(address, ports=(DEFAULT_PORT,), timeout=5):
+        return None
+    # An Apple TV answers only a few hundred closed ports a second and drops the
+    # rest, but always answers open ones. So a short wait finds the port in
+    # seconds; the slow pass is for poor connections.
+    checked = set(first)
+    for wait, concurrency in ((0.4, 512), (1.0, SCAN_CONCURRENCY)):
+        ports = await scan_open_ports(address, exclude=checked, timeout=wait, concurrency=concurrency)
+        checked.update(ports)
+
+        async def offered(port):
+            return port if await _offers(address, port, option, timeout) else None
+
+        # Other services never answer the handshake, so ask all ports at once.
+        probes = [asyncio.create_task(offered(port)) for port in ports]
+        try:
+            for probe in asyncio.as_completed(probes):
+                port = await probe
+                if port is not None:
+                    return port
+        finally:
+            for probe in probes:
+                probe.cancel()
+            await asyncio.gather(*probes, return_exceptions=True)
+    return None

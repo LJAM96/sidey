@@ -99,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/admin/devices", s.admin(s.handleAdminCreateDevice))
 	mux.Handle("DELETE /api/v1/admin/devices/{id}", s.admin(s.handleAdminDeleteDevice))
 	mux.Handle("GET /api/v1/admin/tvos/pairing/devices", s.admin(s.handleTvosPairingDiscover))
+	mux.Handle("POST /api/v1/admin/tvos/pairing/start", s.admin(s.handleTvosPairingStart))
 	mux.Handle("POST /api/v1/admin/tvos/pairing", s.admin(s.handleTvosPairing))
 
 	mux.Handle("GET /api/v1/admin/store/sources", s.adminOrToken("read", s.handleListStoreSources))

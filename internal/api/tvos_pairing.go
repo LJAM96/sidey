@@ -22,7 +22,8 @@ import (
 
 const defaultTvosPairingSocket = "/run/sidey/tvos-pairing.sock"
 
-type tvosPairRequest struct {
+// tvosPaired is what the host learned by connecting with the new pairing.
+type tvosPaired struct {
 	Name       string `json:"name"`
 	Udid       string `json:"udid"`
 	Model      string `json:"model"`
@@ -30,7 +31,6 @@ type tvosPairRequest struct {
 	Address    string `json:"address"`
 	Port       int    `json:"port"`
 	Identifier string `json:"identifier"`
-	Pin        string `json:"pin"`
 }
 
 func tvosPairingSocketPath() string {
@@ -82,104 +82,122 @@ func (s *Server) handleTvosPairingDiscover(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"devices": response["devices"]})
 }
 
-func (s *Server) handleTvosPairing(w http.ResponseWriter, r *http.Request) {
-	var req tvosPairRequest
+// handleTvosPairingStart contacts the Apple TV, which then shows a PIN. The
+// answer names the session that handleTvosPairing finishes. A TV that still
+// trusts this host needs no PIN and is saved straight away.
+func (s *Server) handleTvosPairingStart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Address string `json:"address"`
+		Port    int    `json:"port"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	req.Udid = strings.TrimSpace(req.Udid)
-	req.Model = strings.TrimSpace(req.Model)
-	req.OsVersion = strings.TrimSpace(req.OsVersion)
 	req.Address = strings.TrimSpace(req.Address)
-	req.Identifier = strings.TrimSpace(req.Identifier)
-	req.Pin = strings.TrimSpace(req.Pin)
 	if req.Address == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "address is required"})
 		return
 	}
-	if req.Port < 1 || req.Port > 65535 {
+	if req.Port < 0 || req.Port > 65535 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "port must be between 1 and 65535"})
 		return
 	}
+	s.advanceTvosPairing(w, r, map[string]any{"op": "start", "address": req.Address, "port": req.Port})
+}
+
+// handleTvosPairing finishes a started pairing with the PIN from the TV.
+func (s *Server) handleTvosPairing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Session string `json:"session"`
+		Pin     string `json:"pin"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	req.Pin = strings.TrimSpace(req.Pin)
 	if len(req.Pin) != 6 || strings.Trim(req.Pin, "0123456789") != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "pin must be 6 digits"})
 		return
 	}
+	if req.Session == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "start pairing first"})
+		return
+	}
+	s.advanceTvosPairing(w, r, map[string]any{"op": "finish", "session": req.Session, "pin": req.Pin})
+}
 
-	result, err := callTvosPairing(r.Context(), map[string]any{
-		"op":         "pair",
-		"address":    req.Address,
-		"port":       req.Port,
-		"identifier": req.Identifier,
-		"pin":        req.Pin,
-		"name":       req.Name,
-	})
+func (s *Server) advanceTvosPairing(w http.ResponseWriter, r *http.Request, request map[string]any) {
+	result, err := callTvosPairing(r.Context(), request)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
-	identifier, _ := result["identifier"].(string)
-	if identifier == "" {
-		identifier = req.Identifier
-	}
-	udid := req.Udid
-	if udid == "" {
-		udid = identifier
-	}
-	if udid == "" {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "the device did not report an identifier"})
+	if needsPin, _ := result["needs_pin"].(bool); needsPin {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "pin_required", "session": result["session"]})
 		return
 	}
-	if req.Name == "" {
-		req.Name = "Apple TV"
+	var tv tvosPaired
+	raw, err := json.Marshal(result["device"])
+	if err == nil {
+		err = json.Unmarshal(raw, &tv)
 	}
-
-	var deviceID uuid.UUID
-	err = s.pool.QueryRow(r.Context(), `
-		INSERT INTO devices (udid, platform, device_name, model, os_version, pairing_status, last_connected_at)
-		VALUES ($1, 'tvos', $2, $3, $4, 'paired', now())
-		ON CONFLICT (udid) DO UPDATE SET
-			platform = 'tvos',
-			device_name = EXCLUDED.device_name,
-			model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE devices.model END,
-			os_version = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE devices.os_version END,
-			pairing_status = 'paired',
-			last_connected_at = now()
-		RETURNING id`, udid, req.Name, req.Model, req.OsVersion).Scan(&deviceID)
+	if err != nil || tv.Udid == "" || tv.Identifier == "" || tv.Address == "" {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "the Apple TV did not report its identity"})
+		return
+	}
+	deviceID, err := s.savePairedTvos(r.Context(), tv)
 	if err != nil {
+		s.logger.Error("could not save paired Apple TV", "error", err)
 		s.writeError(w, http.StatusInternalServerError, "saving paired device failed")
 		return
 	}
-	_, err = s.pool.Exec(r.Context(), `
+	s.audit.Record(r.Context(), "admin", "tvos.paired", audit.WithData(map[string]any{
+		"device_id": deviceID, "udid": tv.Udid, "address": tv.Address,
+	}))
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": deviceID.String(), "udid": tv.Udid, "device_name": tv.Name,
+		"model": tv.Model, "os_version": tv.OsVersion, "status": "paired",
+	})
+}
+
+// savePairedTvos records the TV and how to reach it. It belongs to the device
+// service on this host, which holds the pairing: the scheduler only renews
+// apps on devices that have one.
+func (s *Server) savePairedTvos(ctx context.Context, tv tvosPaired) (uuid.UUID, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer tx.Rollback(ctx)
+	var deviceID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		INSERT INTO devices (udid, platform, device_name, model, os_version, pairing_status, last_connected_at, agent_id)
+		VALUES ($1, 'tvos', $2, $3, $4, 'paired', now(),
+			(SELECT id FROM agents WHERE role = $5 ORDER BY last_heartbeat_at DESC NULLS LAST LIMIT 1))
+		ON CONFLICT (udid) DO UPDATE SET
+			platform = 'tvos',
+			device_name = EXCLUDED.device_name,
+			model = EXCLUDED.model,
+			os_version = EXCLUDED.os_version,
+			agent_id = COALESCE(EXCLUDED.agent_id, devices.agent_id),
+			pairing_status = 'paired',
+			last_connected_at = now()
+		RETURNING id`, tv.Udid, tv.Name, tv.Model, tv.OsVersion, deviceServiceRole).Scan(&deviceID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if _, err = tx.Exec(ctx, `
 		INSERT INTO tvos_pairing_targets (device_id, address, port, identifier, paired_at)
 		VALUES ($1, $2, $3, $4, now())
 		ON CONFLICT (device_id) DO UPDATE SET
 			address = EXCLUDED.address, port = EXCLUDED.port,
 			identifier = EXCLUDED.identifier, paired_at = now()`,
-		deviceID, req.Address, req.Port, identifier)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "saving Apple TV target failed")
-		return
+		deviceID, tv.Address, tv.Port, tv.Identifier); err != nil {
+		return uuid.Nil, err
 	}
-
-	s.audit.Record(r.Context(), "admin", "tvos.paired", audit.WithData(map[string]any{
-		"device_id": deviceID,
-		"udid":      udid,
-		"identifier": identifier,
-		"address":   req.Address,
-	}))
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":          deviceID.String(),
-		"udid":        udid,
-		"identifier":  identifier,
-		"device_name": req.Name,
-		"address":     req.Address,
-		"port":        req.Port,
-		"status":      "paired",
-	})
+	return deviceID, tx.Commit(ctx)
 }
 
 // addTvosTargetParams copies the network target recorded during dashboard

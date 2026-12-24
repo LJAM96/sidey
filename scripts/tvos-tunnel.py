@@ -34,6 +34,8 @@ from pymobiledevice3.remote.tunnel_service import (
     start_tunnel_over_remotepairing,
 )
 
+from pairing_ports import find_service_port
+
 DEFAULT_PORT = 49152  # RemotePairing daemon port (advertised via Bonjour)
 
 
@@ -45,7 +47,10 @@ async def main():
     parser.add_argument("--endpoint-file", default="/run/sidey/tvs-endpoint", help="file to write 'HOST PORT' into once the tunnel is up")
     args = parser.parse_args()
 
-    service = RemotePairingTunnelService(args.udid, args.address, args.port)
+    port = await find_service_port(args.address, "allowsIncomingTunnelConnections", (args.port, DEFAULT_PORT))
+    if port is None:
+        raise SystemExit("Apple TV is unreachable. Check that it is on and connected to the same private network.")
+    service = RemotePairingTunnelService(args.udid, args.address, port, connect_timeout=15)
     await service.connect(autopair=False)
     print("VERIFY OK", flush=True)
     async with start_tunnel_over_remotepairing(service, protocol=TunnelProtocol.TCP) as result:
@@ -56,8 +61,7 @@ async def main():
                 f.write(endpoint)
         except OSError as e:
             print(f"warning: could not write {args.endpoint_file}: {e}", flush=True)
-        while True:
-            await asyncio.sleep(3600)
+        await result.client.wait_closed()
 
 
 if __name__ == "__main__":

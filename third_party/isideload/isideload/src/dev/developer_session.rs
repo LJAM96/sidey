@@ -31,6 +31,7 @@ pub struct DeveloperSession {
     adsid: String,
     client: Arc<GrandSlam>,
     anisette_generator: AnisetteDataGenerator,
+    tvos: bool,
 }
 
 impl DeveloperSession {
@@ -45,7 +46,14 @@ impl DeveloperSession {
             adsid,
             client,
             anisette_generator,
+            tvos: false,
         }
+    }
+
+    /// Make every developer request apply to tvOS. Otherwise Apple considers
+    /// only iOS devices and refuses a profile for a team with just an Apple TV.
+    pub fn set_tvos(&mut self, tvos: bool) {
+        self.tvos = tvos;
     }
 
     pub async fn from_account(account: &mut AppleAccount) -> Result<Self, Report> {
@@ -101,7 +109,13 @@ impl DeveloperSession {
             "userLocale": ["en_US"],
         });
 
-        let body = base.into_iter().chain(body).collect();
+        let platform = if self.tvos {
+            plist!(dict { "DTDK_Platform": "tvos", "subPlatform": "tvOS" })
+        } else {
+            Dictionary::new()
+        };
+
+        let body = base.into_iter().chain(platform).chain(body).collect();
 
         let text = self
             .client

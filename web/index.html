@@ -671,7 +671,7 @@
         <span id="deviceCountBadge" class="badge badge-neutral">0 Devices</span>
         <button class="btn btn-sm btn-primary" onclick="openAddDeviceModal()">+ Add Device</button>
         <button class="btn btn-sm" type="button" id="openUSBPairing">Pair iPhone over USB</button>
-        <button class="btn btn-sm" onclick="openTvosPairingModal()" title="Pair an Apple TV with the PIN shown on the TV">Pair Apple TV</button>
+        <button class="btn btn-sm" onclick="openTvosPairing()" title="Pair an Apple TV with the PIN shown on the TV">Pair Apple TV</button>
         <button class="btn btn-sm" onclick="openPairModal()" title="Show a single-use pairing code for the iOS app">Pair iOS app</button>
       </div>
     </div>
@@ -748,7 +748,7 @@
         <div class="guide-box" style="margin-top:12px;">
           <strong>Connecting a new device:</strong>
           <ul style="margin-left: 18px; margin-top: 6px;">
-            <li><strong>Apple TV (tvOS)</strong>: Click <strong>Pair Apple TV</strong> above. Put the TV in pairing mode (Settings → Remotes and Devices → Remote App and Devices) and enter the PIN it shows. The Sidey host must be able to reach the TV's address; Bonjour discovery only works when they share a LAN.</li>
+            <li><strong>Apple TV (tvOS)</strong>: Click <strong>Pair Apple TV</strong> above. On the TV, open Settings → Remotes and Devices → Remote App and Devices and stay there. The TV shows a PIN once Sidey connects. If Sidey runs elsewhere, install Tailscale on the TV.</li>
             <li><strong>iPhone / iPad (Wireless RSD)</strong>: Ensure device is on the Tailnet (or Wi-Fi), and pair once over USB with: <code>pymobiledevice3 lockdown remotepairing --pair</code>. The <code>sidey-wireless-tunnel</code> service connects automatically.</li>
           </ul>
         </div>
@@ -968,63 +968,6 @@
         <button type="submit" class="btn btn-primary">Register Device</button>
       </div>
     </form>
-  </div>
-</div>
-
-<!-- Pair Apple TV Modal -->
-<div id="tvosPairingModal" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.7); align-items:center; justify-content:center; z-index:100; backdrop-filter:blur(4px);">
-  <div style="background:var(--surface); border:1px solid var(--surface-border); border-radius:var(--radius-lg); width:100%; max-width:520px; padding:24px; box-shadow:0 20px 25px -5px rgba(0,0,0,0.5);">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-      <div style="font-size:16px; font-weight:600;">Pair Apple TV</div>
-      <button style="background:none; border:none; color:var(--text-muted); font-size:22px; cursor:pointer;" onclick="closeTvosPairingModal()">&times;</button>
-    </div>
-    <div class="guide-box" style="margin-bottom:16px;">
-      1. On the Apple TV open <strong>Settings → Remotes and Devices → Remote App and Devices</strong>.<br>
-      2. Select <strong>Add Device</strong>; the TV shows a 6-digit PIN.<br>
-      3. Enter that PIN below. The pairing record is saved on the Sidey host.
-    </div>
-    <div id="tvosPairStatus" class="text-muted" style="font-size:13px; min-height:20px; margin-bottom:12px;"></div>
-    <div style="display:flex; flex-direction:column; gap:10px;">
-      <div>
-        <label class="input-label">Nearby Apple TVs (Bonjour)</label>
-        <div style="display:flex; gap:8px;">
-          <select id="tvosDiscovered" class="select-input" style="flex:1;"><option value="">No discovery run yet</option></select>
-          <button type="button" class="btn btn-sm" id="tvosDiscoverBtn" onclick="discoverTvosDevices()">Scan</button>
-        </div>
-      </div>
-      <div>
-        <label class="input-label">Apple TV address</label>
-        <input type="text" id="tvosAddress" class="input-field" placeholder="192.168.1.12 or a tailnet IP">
-      </div>
-      <div style="display:flex; gap:10px;">
-        <div style="flex:1;">
-          <label class="input-label">Port</label>
-          <input type="number" id="tvosPort" class="input-field" value="49152" min="1" max="65535">
-        </div>
-        <div style="flex:2;">
-          <label class="input-label">Identifier (optional, learned automatically)</label>
-          <input type="text" id="tvosIdentifier" class="input-field mono" placeholder="from discovery, or leave blank">
-        </div>
-      </div>
-      <div>
-        <label class="input-label">6-digit PIN from the TV</label>
-        <input type="text" id="tvosPin" class="input-field mono" inputmode="numeric" maxlength="6" placeholder="123456">
-      </div>
-      <div style="display:flex; gap:10px;">
-        <div style="flex:1;">
-          <label class="input-label">Device name</label>
-          <input type="text" id="tvosName" class="input-field" placeholder="Living Room Apple TV">
-        </div>
-        <div style="flex:1;">
-          <label class="input-label">Model / tvOS version (optional)</label>
-          <input type="text" id="tvosModel" class="input-field" placeholder="Apple TV 4K">
-        </div>
-      </div>
-      <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:6px;">
-        <button type="button" class="btn" onclick="closeTvosPairingModal()">Cancel</button>
-        <button type="button" class="btn btn-primary" id="tvosPairBtn" onclick="pairTvosDevice()">Pair Apple TV</button>
-      </div>
-    </div>
   </div>
 </div>
 
@@ -2555,94 +2498,10 @@ document.getElementById("addDeviceForm").onsubmit = async (e) => {
   }
 };
 
-// -------------------------------------------------------------
-// Apple TV (tvOS) PIN pairing
-// -------------------------------------------------------------
-let tvosDiscovery = [];
-
-function openTvosPairingModal() {
-  const modal = document.getElementById("tvosPairingModal");
-  modal.style.display = "flex";
-  document.getElementById("tvosPairStatus").textContent = "";
-  document.getElementById("tvosPin").value = "";
-  document.getElementById("tvosDiscovered").innerHTML = '<option value="">No discovery run yet</option>';
-  tvosDiscovery = [];
-}
-
-function closeTvosPairingModal() {
-  document.getElementById("tvosPairingModal").style.display = "none";
-}
-
-async function discoverTvosDevices() {
-  const btn = document.getElementById("tvosDiscoverBtn");
-  const status = document.getElementById("tvosPairStatus");
-  btn.disabled = true;
-  status.textContent = "Looking for Apple TVs…";
-  try {
-    const res = await apiFetch("/api/v1/admin/tvos/pairing/devices");
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-    tvosDiscovery = body.devices || [];
-    const select = document.getElementById("tvosDiscovered");
-    select.innerHTML = '<option value="">Choose a discovered Apple TV</option>';
-    tvosDiscovery.forEach((dev, i) => {
-      const option = document.createElement("option");
-      option.value = String(i);
-      option.textContent = `${dev.name || "Apple TV"} (${dev.addresses?.[0] || "no address"}:${dev.port})`;
-      select.appendChild(option);
-    });
-    status.textContent = tvosDiscovery.length
-      ? `Found ${tvosDiscovery.length} Apple TV(s). Choose one or enter the address manually.`
-      : "No Apple TVs found. Enter the address and port manually.";
-  } catch (err) {
-    status.textContent = err.message;
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-document.getElementById("tvosDiscovered").addEventListener("change", (event) => {
-  const dev = tvosDiscovery[Number(event.target.value)];
-  if (!dev) return;
-  document.getElementById("tvosAddress").value = dev.addresses?.[0] || "";
-  document.getElementById("tvosPort").value = dev.port || 49152;
-  document.getElementById("tvosIdentifier").value = dev.identifier || "";
-  if (!document.getElementById("tvosName").value) document.getElementById("tvosName").value = dev.name || "";
-});
-
-async function pairTvosDevice() {
-  const btn = document.getElementById("tvosPairBtn");
-  const status = document.getElementById("tvosPairStatus");
-  const address = document.getElementById("tvosAddress").value.trim();
-  const port = Number(document.getElementById("tvosPort").value) || 49152;
-  const pin = document.getElementById("tvosPin").value.trim();
-  if (!address) { status.textContent = "Enter the Apple TV address."; return; }
-  if (!/^\d{6}$/.test(pin)) { status.textContent = "Enter the 6-digit PIN shown on the TV."; return; }
-  btn.disabled = true;
-  status.textContent = "Pairing with the Apple TV…";
-  try {
-    const res = await apiFetch("/api/v1/admin/tvos/pairing", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        address: address,
-        port: port,
-        pin: pin,
-        identifier: document.getElementById("tvosIdentifier").value.trim(),
-        name: document.getElementById("tvosName").value.trim(),
-        model: document.getElementById("tvosModel").value.trim()
-      })
-    });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-    status.textContent = `Paired ${body.identifier || body.device_name}. The device is ready for installs.`;
-    closeTvosPairingModal();
-    fetchDashboard();
-  } catch (err) {
-    status.textContent = err.message;
-  } finally {
-    btn.disabled = false;
-  }
+// Apple TV pairing lives in the new dashboard, on its Devices page.
+function openTvosPairing() {
+  try { localStorage.setItem("sidey2.dest", "devices"); } catch (e) {}
+  location.href = "/v2/";
 }
 
 async function deleteDevice(devId, devName) {

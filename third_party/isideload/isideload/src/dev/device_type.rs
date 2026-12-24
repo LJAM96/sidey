@@ -11,7 +11,9 @@ impl DeveloperDeviceType {
         match self {
             DeveloperDeviceType::Any => "",
             DeveloperDeviceType::Ios => "ios/",
-            DeveloperDeviceType::Tvos => "tvos/",
+            // Apple has no tvos/ endpoints. tvOS uses the iOS ones, and the request
+            // body names the platform: see `DeveloperSession::set_tvos`.
+            DeveloperDeviceType::Tvos => "ios/",
             DeveloperDeviceType::Watchos => "watchos/",
         }
     }

@@ -232,6 +232,10 @@ async fn main() {
         }
     };
 
+    dev_session.set_tvos(matches!(
+        device_type,
+        Some(isideload::dev::device_type::DeveloperDeviceType::Tvos)
+    ));
     let teams = match dev_session.list_teams().await {
         Ok(t) => t,
         Err(e) => {
