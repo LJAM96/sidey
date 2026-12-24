@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // fakeTvosHost answers one request per connection, like tvos-pair.py.
@@ -77,5 +79,52 @@ func TestTvosPairingStartsThenTakesThePin(t *testing.T) {
 	}
 	if owner != agentID.String() || address != "100.64.0.9" || identifier != "tvos-100-64-0-9" {
 		t.Fatalf("saved %s %s %s", owner, address, identifier)
+	}
+}
+
+// TestManualRefreshReachesTheAppleTV: without the platform and address the
+// device service would send an Apple TV renewal to the iPhone installer.
+func TestManualRefreshReachesTheAppleTV(t *testing.T) {
+	truncate(t)
+	ctx := t.Context()
+	var deviceID, artifactID, accountID, signedID uuid.UUID
+	for _, step := range []struct {
+		into  *uuid.UUID
+		query string
+		args  func() []any
+	}{
+		{&deviceID, `INSERT INTO devices (udid, platform, device_name) VALUES ('TV-1', 'tvos', 'Bedroom') RETURNING id`, func() []any { return nil }},
+		{&artifactID, `INSERT INTO artifacts (sha256, filename) VALUES ('src', 'app.ipa') RETURNING id`, func() []any { return nil }},
+		{&accountID, `INSERT INTO apple_accounts (label) VALUES ('tv@example.com') RETURNING id`, func() []any { return nil }},
+		{&signedID, `INSERT INTO signed_artifacts (source_artifact_id, account_id, device_id, signed_ipa_sha256) VALUES ($1, $2, $3, 'signed') RETURNING id`, func() []any { return []any{artifactID, accountID, deviceID} }},
+	} {
+		if err := pool.QueryRow(ctx, step.query, step.args()...).Scan(step.into); err != nil {
+			t.Fatalf("%s: %v", step.query, err)
+		}
+	}
+	deploymentID := newDeployment(t, deviceID, "tv")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO installation_records (deployment_id, signed_artifact_id, provisioning_expiry_at)
+		VALUES ($1, $2, now() + interval '7 days')`, deploymentID, signedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tvos_pairing_targets (device_id, address, port, identifier, paired_at)
+		VALUES ($1, '100.64.0.9', 49152, 'tvos-100-64-0-9', now())`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+
+	res, body := doJSON(t, "POST", "/api/v1/admin/refresh", adminKey, map[string]any{"deployment_id": deploymentID, "reason": "manual"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("refresh: %d %v", res.StatusCode, body)
+	}
+	var platform, address, identifier string
+	if err := pool.QueryRow(ctx, `
+		SELECT parameters->>'platform', parameters->>'device_ip', parameters->>'device_identifier'
+		FROM jobs WHERE job_type = 'refresh'`).Scan(&platform, &address, &identifier); err != nil {
+		t.Fatal(err)
+	}
+	if platform != "tvos" || address != "100.64.0.9" || identifier != "tvos-100-64-0-9" {
+		t.Fatalf("job targets %q %q %q", platform, address, identifier)
 	}
 }

@@ -386,6 +386,7 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 	var (
 		deviceID         uuid.UUID
 		udid, deviceName string
+		platform         string
 		expiryAt         time.Time
 		sourceID         uuid.UUID
 		prevSignedID     uuid.UUID
@@ -393,7 +394,7 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 		appleID          string
 	)
 	err := s.pool.QueryRow(r.Context(), `
-		SELECT dep.device_id, d.udid, COALESCE(d.device_name, ''),
+		SELECT dep.device_id, d.udid, COALESCE(d.device_name, ''), COALESCE(d.platform, 'ios'),
 		       ir.provisioning_expiry_at,
 		       sa.source_artifact_id, ir.signed_artifact_id,
 		       acc.id, acc.label
@@ -403,7 +404,7 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 		JOIN signed_artifacts sa ON sa.id = ir.signed_artifact_id
 		JOIN apple_accounts acc ON acc.id = sa.account_id
 		WHERE dep.id = $1`, req.DeploymentID).
-		Scan(&deviceID, &udid, &deviceName, &expiryAt, &sourceID, &prevSignedID,
+		Scan(&deviceID, &udid, &deviceName, &platform, &expiryAt, &sourceID, &prevSignedID,
 			&accountID, &appleID)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -411,18 +412,22 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	params, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"deployment_id":               req.DeploymentID.String(),
 		"source_artifact_id":          sourceID.String(),
 		"previous_signed_artifact_id": prevSignedID.String(),
 		"apple_account_id":            accountID.String(),
 		"apple_id":                    appleID,
 		"udid":                        udid,
+		"device_udid":                 udid,
+		"platform":                    platform,
 		"device_name":                 deviceName,
 		"expiry_at":                   expiryAt.UTC().Format(time.RFC3339),
 		"artifact_id":                 sourceID.String(),
 		"reason":                      req.Reason,
-	})
+	}
+	s.addTvosTargetParams(r.Context(), deviceID, fields)
+	params, err := json.Marshal(fields)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "parameter encoding failed")
 		return
