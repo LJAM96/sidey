@@ -6,7 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -39,23 +42,58 @@ func configuredProviders(primary, fallback string) ([]string, error) {
 	return providers, nil
 }
 
-func availableProvider(providers []string) (string, error) {
+const providerFile = "anisette_provider"
+
+// chooseProvider picks the anisette provider for a job. Apple sees each
+// provider as a different computer and asks for a verification code the first
+// time, so once one has signed in, unattended work stays with it: during an
+// outage the job waits and retries instead of failing on a code nobody is there
+// to enter. App ID jobs are started by a person, who can answer, so they may
+// move to another provider.
+func chooseProvider(cfg config, jobType string) (string, error) {
+	providers := cfg.providers
+	if raw, err := os.ReadFile(filepath.Join(cfg.agentStateDir, providerFile)); err == nil {
+		if trusted := strings.TrimSpace(string(raw)); slices.Contains(providers, trusted) {
+			if jobType != "appids" {
+				return trusted, nil
+			}
+			providers = append([]string{trusted}, slices.DeleteFunc(slices.Clone(providers),
+				func(p string) bool { return p == trusted })...)
+		}
+	}
+	return availableProvider(providers, 15*time.Second)
+}
+
+// rememberProvider records that Apple accepted a sign-in through this job's
+// provider.
+func rememberProvider(cfg config) {
+	path := filepath.Join(cfg.agentStateDir, providerFile)
+	if err := os.WriteFile(path, []byte(cfg.anisetteURL+"\n"), 0o600); err != nil {
+		log.Printf("could not record the anisette provider: %v", err)
+	}
+}
+
+// availableProvider returns the first provider that answers. Public providers
+// are sometimes slow without being down, so each gets a generous timeout.
+func availableProvider(providers []string, timeout time.Duration) (string, error) {
 	if len(providers) == 1 {
 		return providers[0], nil
 	}
 	client := &http.Client{
-		Timeout:       5 * time.Second,
+		Timeout:       timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	for _, provider := range providers {
 		resp, err := client.Get(provider + "/v3/client_info")
 		if err != nil {
+			log.Printf("anisette provider %s unavailable: %v", provider, err)
 			continue
 		}
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
 			return provider, nil
 		}
+		log.Printf("anisette provider %s unavailable: HTTP %d", provider, resp.StatusCode)
 	}
 	return "", errors.New("anisette providers unavailable")
 }

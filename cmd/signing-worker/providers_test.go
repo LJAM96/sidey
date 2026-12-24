@@ -4,6 +4,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -90,4 +92,28 @@ func TestLeaseIsRenewedWhileWaiting(t *testing.T) {
 	if len(renewed) != 0 {
 		t.Fatal("lease renewed after the job finished")
 	}
+}
+
+// Switching provider makes Apple ask for a code, which only a person can enter.
+func TestUnattendedJobsKeepTheTrustedProvider(t *testing.T) {
+	down := httptest.NewServer(http.NotFoundHandler())
+	defer down.Close()
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer up.Close()
+	cfg := config{agentStateDir: t.TempDir(), providers: []string{down.URL, up.URL}}
+	check := func(jobType, want string) {
+		t.Helper()
+		if got, err := chooseProvider(cfg, jobType); err != nil || got != want {
+			t.Fatalf("%s: got %q, %v; want %q", jobType, got, err, want)
+		}
+	}
+	check("sign", up.URL) // nothing trusted yet: first that answers
+	cfg.anisetteURL = down.URL
+	rememberProvider(cfg)
+	check("sign", down.URL)
+	check("appids", up.URL)
+	if err := os.WriteFile(filepath.Join(cfg.agentStateDir, providerFile), []byte("https://removed.example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("sign", up.URL) // no longer configured
 }

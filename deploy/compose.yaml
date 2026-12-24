@@ -113,7 +113,7 @@ services:
       # Apple ID or password. To self-host, enable the local-anisette profile
       # and set SIDEY_ANISETTE_URL=http://127.0.0.1:6970.
       SIDEY_ANISETTE_URL: ${SIDEY_ANISETTE_URL:-https://ani.iloader.app}
-      SIDEY_ANISETTE_FALLBACK_URLS: ${SIDEY_ANISETTE_FALLBACK_URLS-https://ani.sidestore.io}
+      SIDEY_ANISETTE_FALLBACK_URLS: ${SIDEY_ANISETTE_FALLBACK_URLS-https://mac-ani.jkcoxson.com,https://ani.sidestore.io}
       SIDEY_ANISETTE_CLIENT_PROFILE: ${SIDEY_ANISETTE_CLIENT_PROFILE:-current}
       SIDEY_ANISETTE_CLIENT_INFO: ${SIDEY_ANISETTE_CLIENT_INFO:-}
       SIDEY_ANISETTE_USER_AGENT: ${SIDEY_ANISETTE_USER_AGENT:-}

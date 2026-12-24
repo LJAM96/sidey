@@ -449,9 +449,9 @@ func claimAndRun(cfg config, agentKey string) {
 }
 
 func dispatchJob(cfg config, agentKey, jobID, jobType string, deviceID *string, rawParams json.RawMessage) {
-	provider, err := availableProvider(cfg.providers)
+	provider, err := chooseProvider(cfg, jobType)
 	if err != nil {
-		postJobStatus(cfg, agentKey, jobID, "failed", nil, "network", "No configured anisette provider is reachable. Check the provider settings and retry.", nil)
+		postJobStatus(cfg, agentKey, jobID, "failed", nil, "network", "The outside service Sidey needs for Apple sign-in is not answering. Try again in a few minutes.", nil)
 		return
 	}
 	cfg.anisetteURL = provider
@@ -617,6 +617,7 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 		return
 	}
 	appleGate.noteRun(true, false)
+	rememberProvider(cfg)
 	progress = 85
 	postJobStatus(cfg, agentKey, jobID, "in_progress", &progress, "", "", nil)
 
@@ -740,6 +741,7 @@ func runExportP12Job(cfg config, agentKey, jobID string, rawParams json.RawMessa
 	}
 	log.Printf("job %s: exported p12 (sha256 %s, cert %s)", jobID, result.P12Sha256, result.CertSerial)
 	appleGate.noteRun(true, false)
+	rememberProvider(cfg)
 }
 
 type p12exportResult struct {
@@ -835,6 +837,7 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 
 	encryptState(cfg.stateRuntime, cfg.agentStateDir)
 	appleGate.noteRun(true, false)
+	rememberProvider(cfg)
 
 	summary := map[string]any{
 		"mode":               result.Mode,
