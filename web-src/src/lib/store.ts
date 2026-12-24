@@ -28,6 +28,8 @@ export interface StoreApp {
   icon_url?: string;
   source?: string;
   source_type?: string;
+  /** "tvos" for Apple TV apps. */
+  platform?: string;
   versions?: StoreVersion[];
   bundle_id?: string;
   version?: string;

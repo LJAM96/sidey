@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { apiFetch, fetchStatus, fetchTable } from "../lib/api";
   import type { AppleAccount } from "../lib/accounts";
-  import { addStoreSource } from "../lib/livecontainer";
+  import { addStoreSource, githubToken, type GithubTokenStatus } from "../lib/livecontainer";
   import {
     activeVersion,
     appVersions,
@@ -158,6 +158,30 @@
     }
   }
 
+  let token = $state<GithubTokenStatus>({ configured: false });
+  let newToken = $state("");
+  let tokenBusy = $state(false);
+  let tokenMessage = $state<string | null>(null);
+
+  async function changeToken(change?: { token: string } | "remove") {
+    tokenBusy = true;
+    tokenMessage = null;
+    try {
+      token = await githubToken(change);
+      newToken = "";
+      if (change) {
+        tokenMessage = token.configured ? "Token saved. You can now add your private repository." : "Token removed.";
+        await load();
+      }
+    } catch (err) {
+      tokenMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      tokenBusy = false;
+    }
+  }
+
+  onMount(() => void changeToken());
+
   async function unwatch(bundleId?: string) {
     if (!bundleId) return;
     try {
@@ -197,6 +221,29 @@
         {sourceBusy ? "Adding…" : "Add source"}
       </button>
     </form>
+    <h3>Private GitHub repositories</h3>
+    {#if token.configured}
+      <p>
+        Reading private repositories as <strong>{token.login}</strong>{#if token.expires_at}, until {new Date(token.expires_at).toLocaleDateString()}{/if}.
+        <button class="btn" disabled={tokenBusy} onclick={() => confirm("Remove the GitHub token? Private apps will stop updating.") && void changeToken("remove")}>Remove token</button>
+      </p>
+    {:else}
+      <p>
+        <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">Create a fine-grained token</a>
+        for only the repositories you need, with <strong>Contents: Read-only</strong>.
+      </p>
+    {/if}
+    <form
+      class="row"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void changeToken({ token: newToken });
+      }}
+    >
+      <input type="password" autocomplete="off" bind:value={newToken} placeholder="github_pat_…" aria-label="GitHub token" required />
+      <button class="btn" type="submit" disabled={tokenBusy}>{token.configured ? "Replace token" : "Save token"}</button>
+    </form>
+    {#if tokenMessage}<p role="status">{tokenMessage}</p>{/if}
   </details>
 
   <div class="row">
@@ -284,7 +331,9 @@
                 📲 Install LiveContainer (Native)
               </button>
             {:else}
-              <button class="btn" disabled={busyKey === `${app.id}:livecontainer`} onclick={() => void install(app, "livecontainer")}>⚡ LiveContainer</button>
+              {#if app.platform !== "tvos"}
+                <button class="btn" disabled={busyKey === `${app.id}:livecontainer`} onclick={() => void install(app, "livecontainer")}>⚡ LiveContainer</button>
+              {/if}
               <button class="btn-primary" disabled={busyKey === `${app.id}:native`} onclick={() => void install(app, "native")}>📲 Native</button>
             {/if}
             <button class="btn" onclick={() => void watch(app.bundle_id)}>Watch</button>

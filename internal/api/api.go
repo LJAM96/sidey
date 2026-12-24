@@ -104,6 +104,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/admin/store/sources", s.adminOrToken("read", s.handleListStoreSources))
 	mux.Handle("POST /api/v1/admin/store/sources", s.admin(s.handleAddStoreSource))
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		mux.Handle(method+" /api/v1/admin/github-token", s.admin(s.handleGitHubToken))
+	}
 	mux.Handle("DELETE /api/v1/admin/store/sources/{id}", s.admin(s.handleDeleteStoreSource))
 	mux.Handle("GET /api/v1/admin/store/apps", s.adminOrToken("read", s.handleListStoreApps))
 	mux.Handle("POST /api/v1/admin/store/install", s.adminOrToken("control", s.handleStoreInstall))

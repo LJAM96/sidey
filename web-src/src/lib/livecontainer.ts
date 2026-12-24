@@ -155,8 +155,12 @@ const GITHUB_ASSET_PATTERN = /^[A-Za-z0-9_. *?-]{1,180}[.]ipa$/;
 export function normalizeGithubRepo(input: string): string {
   return input
     .trim()
-    .replace(/\/+$/, "")
-    .replace(/^https:\/\/github\.com\//, "")
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, "")
+    .replace(/[?#].*$/, "")
+    .split("/")
+    .slice(0, 2)
+    .join("/")
+    .replace(/\.git$/, "")
     .toLowerCase();
 }
 
@@ -262,6 +266,27 @@ export async function removeGithubSource(
 }
 
 /** Add a store source (legacy addSourceForm). */
+export interface GithubTokenStatus {
+  configured: boolean;
+  login?: string;
+  expires_at?: string;
+}
+
+/** Whether Sidey can read private repositories. Never includes the token. */
+export async function githubToken(
+  change?: { token: string } | "remove",
+  fetcher: Fetcher = defaultFetch,
+): Promise<GithubTokenStatus> {
+  const path = "/api/v1/admin/github-token";
+  const res = await (change === undefined
+    ? fetcher(path)
+    : change === "remove"
+      ? fetcher(path, { method: "DELETE" })
+      : fetcher(path, { ...jsonInit({ token: change.token.trim() }), method: "PUT" }));
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as GithubTokenStatus;
+}
+
 export async function addStoreSource(
   url: string,
   name: string,

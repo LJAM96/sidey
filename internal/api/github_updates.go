@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -72,10 +71,10 @@ func (s *Server) handleSetGitHubUpdateSource(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo := strings.ToLower(strings.TrimPrefix(strings.TrimRight(strings.TrimSpace(req.Repository), "/"), "https://github.com/"))
+	repo, repoOK := githubRepository(req.Repository)
+	repo = strings.ToLower(repo)
 	pattern := strings.TrimSpace(req.AssetPattern)
-	if !githubRepoPattern.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") ||
-		!githubAssetPattern.MatchString(strings.ToLower(pattern)) {
+	if !repoOK || !githubAssetPattern.MatchString(strings.ToLower(pattern)) {
 		s.writeError(w, http.StatusBadRequest, "enter a GitHub owner/repository and an IPA filename or pattern")
 		return
 	}
@@ -109,9 +108,11 @@ func githubUpdateClient() *http.Client {
 			if len(via) >= 5 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Port() != "" {
 				return errors.New("invalid GitHub redirect")
 			}
+			// Downloads redirect to a signed link that needs no token.
+			req.Header.Del("Authorization")
 			switch req.URL.Hostname() {
 			case "release-assets.githubusercontent.com", "objects.githubusercontent.com":
-				if via[0].URL.Host == "github.com" {
+				if via[0].URL.Host == "github.com" || via[0].URL.Host == "api.github.com" {
 					return nil
 				}
 			}
@@ -159,6 +160,7 @@ func (s *Server) syncGitHubUpdates(ctx context.Context, client *http.Client) err
 		release githubRelease
 		err     error
 	}
+	token := loadGitHubCredential().Token
 	releases := make(map[string]listing)
 	for _, source := range sources {
 		if ctx.Err() != nil {
@@ -166,7 +168,7 @@ func (s *Server) syncGitHubUpdates(ctx context.Context, client *http.Client) err
 		}
 		entry, ok := releases[source.repository]
 		if !ok {
-			entry.release, entry.err = loadGitHubRelease(ctx, client, source.repository)
+			entry.release, entry.err = loadGitHubRelease(ctx, client, token, source.repository)
 			releases[source.repository] = entry
 		}
 		if entry.err != nil {
@@ -182,31 +184,21 @@ func (s *Server) syncGitHubUpdates(ctx context.Context, client *http.Client) err
 			s.touchGitHubCheck(ctx, source)
 			continue
 		}
-		if err := s.importGitHubAsset(ctx, client, source, asset); err != nil {
+		if err := s.importGitHubAsset(ctx, client, token, source, asset); err != nil {
 			s.noteGitHubCheck(ctx, source, 0, err.Error())
 		}
 	}
 	return nil
 }
 
-func loadGitHubRelease(ctx context.Context, client *http.Client, repo string) (githubRelease, error) {
+func loadGitHubRelease(ctx context.Context, client *http.Client, token, repo string) (githubRelease, error) {
 	var release githubRelease
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	status, err := githubGetJSON(ctx, client, token, "/repos/"+repo+"/releases/latest", &release)
 	if err != nil {
-		return release, errors.New("invalid GitHub repository")
+		return release, errors.New("could not read the latest release from GitHub")
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Sidey-GitHub-Updates/1.0")
-	res, err := client.Do(req)
-	if err != nil {
-		return release, errors.New("could not reach GitHub")
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return release, fmt.Errorf("GitHub release lookup returned HTTP %d", res.StatusCode)
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&release); err != nil {
-		return release, errors.New("could not read GitHub release")
+	if status != http.StatusOK {
+		return release, githubAccessError(status, repo, token != "")
 	}
 	return release, nil
 }
@@ -238,16 +230,12 @@ func selectGitHubAsset(release githubRelease, source githubUpdateSource) (github
 	return selected, nil
 }
 
-func (s *Server) importGitHubAsset(ctx context.Context, client *http.Client, source githubUpdateSource, asset githubReleaseAsset) error {
+func (s *Server) importGitHubAsset(ctx context.Context, client *http.Client, token string, source githubUpdateSource, asset githubReleaseAsset) error {
 	if asset.Size <= 0 || asset.Size > s.maxArtifactBytes {
 		s.noteGitHubCheck(ctx, source, asset.ID, "GitHub IPA exceeds the allowed size or is empty")
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
-	if err != nil {
-		return errors.New("invalid GitHub asset URL")
-	}
-	res, err := client.Do(req)
+	res, err := openGitHubAsset(ctx, client, token, source.repository, asset.ID, asset.URL)
 	if err != nil {
 		return errors.New("could not download GitHub IPA")
 	}
@@ -276,10 +264,14 @@ func (s *Server) importGitHubAsset(ctx context.Context, client *http.Client, sou
 		s.noteGitHubCheck(ctx, source, asset.ID, "GitHub IPA is not a newer stable version")
 		return nil
 	}
-	return s.stageGitHubUpdate(ctx, source, asset, meta, sum, temp)
+	origin := "github-auto"
+	if githubRepoPrivate(ctx, client, token, source.repository) {
+		origin = "github-auto-private"
+	}
+	return s.stageGitHubUpdate(ctx, source, asset, meta, sum, temp, origin)
 }
 
-func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSource, asset githubReleaseAsset, meta *artifacts.Metadata, sum, temp string) error {
+func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSource, asset githubReleaseAsset, meta *artifacts.Metadata, sum, temp, origin string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return errors.New("could not start GitHub update transaction")
@@ -308,10 +300,10 @@ func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSourc
 	var state string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO artifacts (sha256, filename, bundle_identifier, version, build_number, platform, quarantine_state, source)
-		VALUES ($1, $2, $3, $4, $5, $6, 'approved', 'github-auto')
+		VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7)
 		ON CONFLICT (sha256) DO UPDATE SET sha256 = EXCLUDED.sha256
 		RETURNING id, quarantine_state`,
-		sum, asset.Name, meta.BundleIdentifier, meta.Version, meta.BuildNumber, meta.Platform).Scan(&id, &state)
+		sum, asset.Name, meta.BundleIdentifier, meta.Version, meta.BuildNumber, meta.Platform, origin).Scan(&id, &state)
 	if err != nil {
 		return errors.New("could not register GitHub IPA")
 	}

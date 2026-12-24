@@ -54,6 +54,8 @@ type StoreApp struct {
 	Source      string       `json:"source"`
 	SourceType  string       `json:"source_type"`
 	SourceID    string       `json:"source_id"`
+	Platform    string       `json:"platform,omitempty"` // "tvos" for Apple TV apps
+	Private     bool         `json:"private,omitempty"`  // from a private repository; never published without a login
 	Versions    []AppVersion `json:"versions"`
 
 	// Convenience top-level fields (defaults to primary/stable version)
@@ -207,35 +209,24 @@ func (s *Server) loadStoreSources() []StoreSource {
 	sources := make([]StoreSource, len(defaultSources))
 	copy(sources, defaultSources)
 
-	path := "/var/lib/sidey/store_sources.json"
-	data, err := os.ReadFile(path)
-	if err != nil {
-		path = "/run/sidey/store_sources.json"
-		data, err = os.ReadFile(path)
-	}
-	if err == nil {
-		var custom []StoreSource
-		if err := json.Unmarshal(data, &custom); err == nil {
-			// Deduplicate against defaults
-			for _, c := range custom {
-				exists := false
-				for _, d := range defaultSources {
-					if d.URL == c.URL || d.ID == c.ID {
-						exists = true
-						break
-					}
-				}
-				if !exists {
-					sources = append(sources, c)
-				}
+	// Deduplicate against defaults
+	for _, c := range loadCustomSourcesFile() {
+		exists := false
+		for _, d := range defaultSources {
+			if d.URL == c.URL || d.ID == c.ID {
+				exists = true
+				break
 			}
+		}
+		if !exists {
+			sources = append(sources, c)
 		}
 	}
 	return sources
 }
 
 func (s *Server) saveCustomSources(custom []StoreSource) error {
-	paths := []string{"/var/lib/sidey/store_sources.json", "/run/sidey/store_sources.json"}
+	paths := customSourcePaths()
 	data, err := json.MarshalIndent(custom, "", "  ")
 	if err != nil {
 		return err
@@ -258,8 +249,29 @@ const accretionDiscoveredURL = "https://raw.githubusercontent.com/GETAccretion/g
 // discoveredManagedBy marks sources added by the mirror sync below.
 const discoveredManagedBy = "accretion-discovered"
 
+// customSourcePaths lists where sources are kept, most durable first. Reads
+// use the first copy that exists, so older installs migrate on the next save.
+func customSourcePaths() []string {
+	if p := os.Getenv("SIDEY_STORE_SOURCES_FILE"); p != "" {
+		return []string{p}
+	}
+	return []string{
+		filepath.Join(controlPlaneStateDir, "store_sources.json"),
+		"/var/lib/sidey/store_sources.json", "/run/sidey/store_sources.json",
+	}
+}
+
+func clearStoreCache() {
+	globalStoreCache.Lock()
+	globalStoreCache.apps = nil
+	globalStoreCache.Unlock()
+}
+
 func discoveredRemovedPaths() []string {
-	return []string{"/var/lib/sidey/store_sources_removed.json", "/run/sidey/store_sources_removed.json"}
+	return []string{
+		filepath.Join(controlPlaneStateDir, "store_sources_removed.json"),
+		"/var/lib/sidey/store_sources_removed.json", "/run/sidey/store_sources_removed.json",
+	}
 }
 
 // loadDiscoveredRemoved returns URLs the operator deleted after they were
@@ -299,7 +311,7 @@ func saveDiscoveredRemoved(removed map[string]bool) {
 // loadCustomSourcesFile reads the operator-managed source file (same dual
 // path as loadStoreSources, without merging defaults).
 func loadCustomSourcesFile() []StoreSource {
-	for _, p := range []string{"/var/lib/sidey/store_sources.json", "/run/sidey/store_sources.json"} {
+	for _, p := range customSourcePaths() {
 		if data, err := os.ReadFile(p); err == nil {
 			var custom []StoreSource
 			if json.Unmarshal(data, &custom) == nil {
@@ -422,9 +434,24 @@ func (s *Server) handleAddStoreSource(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Type == "github" {
-		req.URL = strings.TrimPrefix(req.URL, "https://github.com/")
-		req.URL = strings.TrimPrefix(req.URL, "http://github.com/")
-		req.URL = strings.TrimSuffix(req.URL, "/")
+		repo, ok := githubRepository(req.URL)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "enter a GitHub owner/repository"})
+			return
+		}
+		// Say now if it can't be read, instead of listing nothing later.
+		token := loadGitHubCredential().Token
+		var releases []json.RawMessage
+		status, err := githubGetJSON(r.Context(), &http.Client{Timeout: 15 * time.Second}, token, "/repos/"+repo+"/releases", &releases)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not reach GitHub"})
+			return
+		}
+		if status != http.StatusOK {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": githubAccessError(status, repo, token != "").Error()})
+			return
+		}
+		req.URL = repo
 		if req.Name == "" {
 			req.Name = req.URL
 		}
@@ -448,10 +475,17 @@ func (s *Server) handleAddStoreSource(w http.ResponseWriter, r *http.Request) {
 		IsDefault: false,
 	}
 
-	var custom []StoreSource
-	path := "/var/lib/sidey/store_sources.json"
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &custom)
+	// Adding the same source again replaces it.
+	custom := make([]StoreSource, 0)
+	for _, existing := range loadCustomSourcesFile() {
+		same := existing.URL == newSrc.URL
+		if newSrc.Type == "github" && existing.Type == "github" {
+			repo, ok := githubRepository(existing.URL)
+			same = ok && strings.EqualFold(repo, newSrc.URL)
+		}
+		if !same {
+			custom = append(custom, existing)
+		}
 	}
 	custom = append(custom, newSrc)
 	_ = s.saveCustomSources(custom)
@@ -476,16 +510,7 @@ func (s *Server) handleDeleteStoreSource(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var custom []StoreSource
-	// NOTE: keep in sync with loadCustomSourcesFile: /var/lib/sidey is
-	// ephemeral in this container, /run/sidey is the persistent copy.
-	for _, p := range []string{"/var/lib/sidey/store_sources.json", "/run/sidey/store_sources.json"} {
-		if data, err := os.ReadFile(p); err == nil {
-			if json.Unmarshal(data, &custom) == nil && len(custom) > 0 {
-				break
-			}
-		}
-	}
+	custom := loadCustomSourcesFile()
 	var filtered []StoreSource
 	for _, src := range custom {
 		if src.ID != id {
@@ -533,7 +558,11 @@ func (s *Server) getStoreApps(ctx context.Context) []StoreApp {
 			defer wg.Done()
 			var apps []StoreApp
 			if src.Type == "github" {
-				apps = fetchGitHubApps(client, src)
+				token := ""
+				if !src.IsDefault {
+					token = loadGitHubCredential().Token
+				}
+				apps = fetchGitHubApps(ctx, client, src, token)
 			} else {
 				apps = fetchAltStoreApps(client, src)
 			}
@@ -1092,22 +1121,11 @@ func fetchAltStoreApps(client *http.Client, src StoreSource) []StoreApp {
 	return results
 }
 
-func fetchGitHubApps(client *http.Client, src StoreSource) []StoreApp {
-	repo := src.URL
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases", repo)
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
+func fetchGitHubApps(ctx context.Context, client *http.Client, src StoreSource, token string) []StoreApp {
+	repo, ok := githubRepository(src.URL)
+	if !ok {
 		return nil
 	}
-	req.Header.Set("User-Agent", "Sidey-ControlPlane/1.0")
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-
-	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	defer resp.Body.Close()
-
 	var releases []struct {
 		TagName     string `json:"tag_name"`
 		Name        string `json:"name"`
@@ -1120,10 +1138,11 @@ func fetchGitHubApps(client *http.Client, src StoreSource) []StoreApp {
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil || len(releases) == 0 {
+	status, err := githubGetJSON(ctx, client, token, "/repos/"+repo+"/releases", &releases)
+	if err != nil || status != http.StatusOK || len(releases) == 0 {
 		return nil
 	}
+	private := githubRepoPrivate(ctx, client, token, repo)
 
 	appName := src.Name
 	if appName == "" {
@@ -1131,7 +1150,8 @@ func fetchGitHubApps(client *http.Client, src StoreSource) []StoreApp {
 		appName = parts[len(parts)-1]
 	}
 
-	var versions []AppVersion
+	// Releases often carry an iPhone and an Apple TV build of the same app.
+	builds := map[string][]AppVersion{}
 	var description string
 
 	for _, rel := range releases {
@@ -1154,10 +1174,14 @@ func fetchGitHubApps(client *http.Client, src StoreSource) []StoreApp {
 					vLabel = fmt.Sprintf("%s (%s)", rel.TagName, cleanAssetName)
 				}
 
-				versions = append(versions, AppVersion{
+				platform, bundleID := "", fmt.Sprintf("com.github.%s", strings.ReplaceAll(repo, "/", "."))
+				if isTvosAsset(asset.Name) {
+					platform, bundleID = "tvos", bundleID+".tvos"
+				}
+				builds[platform] = append(builds[platform], AppVersion{
 					Version:     vLabel,
 					Channel:     channel,
-					BundleID:    fmt.Sprintf("com.github.%s", strings.ReplaceAll(repo, "/", ".")),
+					BundleID:    bundleID,
 					DownloadURL: asset.BrowserDownloadURL,
 					Size:        asset.Size,
 					UpdatedDate: rel.PublishedAt,
@@ -1170,44 +1194,52 @@ func fetchGitHubApps(client *http.Client, src StoreSource) []StoreApp {
 		}
 	}
 
-	if len(versions) == 0 {
-		return nil
-	}
-
-	// Sort versions: stable first, then newest
-	sort.Slice(versions, func(i, j int) bool {
-		if versions[i].Channel == "stable" && versions[j].Channel != "stable" {
-			return true
+	var apps []StoreApp
+	for _, platform := range []string{"", "tvos"} {
+		versions := builds[platform]
+		if len(versions) == 0 {
+			continue
 		}
-		if versions[j].Channel == "stable" && versions[i].Channel != "stable" {
-			return false
+		// Stable first, then newest
+		sort.SliceStable(versions, func(i, j int) bool {
+			if (versions[i].Channel == "stable") != (versions[j].Channel == "stable") {
+				return versions[i].Channel == "stable"
+			}
+			return versions[i].UpdatedDate > versions[j].UpdatedDate
+		})
+		if len(versions) > 6 {
+			versions = versions[:6]
 		}
-		return versions[i].UpdatedDate > versions[j].UpdatedDate
-	})
-
-	if len(versions) > 6 {
-		versions = versions[:6]
+		id, name := fmt.Sprintf("gh-%s", strings.ReplaceAll(repo, "/", "-")), appName
+		if platform == "tvos" {
+			id, name = id+"-tvos", name+" (Apple TV)"
+		}
+		primary := versions[0]
+		apps = append(apps, StoreApp{
+			ID:          id,
+			Name:        name,
+			Developer:   strings.Split(repo, "/")[0],
+			Description: description,
+			IconURL:     fmt.Sprintf("https://github.com/%s.png", strings.Split(repo, "/")[0]),
+			Source:      "GitHub: " + repo,
+			SourceType:  "github",
+			Platform:    platform,
+			Private:     private,
+			Versions:    versions,
+			BundleID:    primary.BundleID,
+			Version:     primary.Version,
+			Channel:     primary.Channel,
+			DownloadURL: primary.DownloadURL,
+			Size:        primary.Size,
+			UpdatedDate: primary.UpdatedDate,
+		})
 	}
+	return apps
+}
 
-	primary := versions[0]
-	app := StoreApp{
-		ID:          fmt.Sprintf("gh-%s", strings.ReplaceAll(repo, "/", "-")),
-		Name:        appName,
-		Developer:   strings.Split(repo, "/")[0],
-		Description: description,
-		IconURL:     fmt.Sprintf("https://github.com/%s.png", strings.Split(repo, "/")[0]),
-		Source:      "GitHub: " + repo,
-		SourceType:  "github",
-		Versions:    versions,
-		BundleID:    primary.BundleID,
-		Version:     primary.Version,
-		Channel:     primary.Channel,
-		DownloadURL: primary.DownloadURL,
-		Size:        primary.Size,
-		UpdatedDate: primary.UpdatedDate,
-	}
-
-	return []StoreApp{app}
+func isTvosAsset(name string) bool {
+	name = strings.ToLower(name)
+	return strings.Contains(name, "tvos") || strings.Contains(name, "appletv")
 }
 
 type storeInstallRequest struct {
@@ -1246,13 +1278,14 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 	if repository != "" {
 		client = githubUpdateClient()
 	}
-	dlReq, err := http.NewRequestWithContext(r.Context(), "GET", req.DownloadURL, nil)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid download url"})
-		return
+	var token string
+	var assetID int64
+	if repository != "" {
+		if token = s.githubTokenForSource(repository); token != "" {
+			assetID = githubAssetID(r.Context(), client, token, repository, req.DownloadURL)
+		}
 	}
-	dlReq.Header.Set("User-Agent", "Sidey-Store-Downloader/1.0")
-	dlResp, err := client.Do(dlReq)
+	dlResp, err := openGitHubAsset(r.Context(), client, token, repository, assetID, req.DownloadURL)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to download IPA from source"})
 		return
@@ -1304,12 +1337,16 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 	// 4. Save artifact in database. Imports land quarantined like uploads
 	// and need explicit approval in the dashboard; re-importing known bytes
 	// never changes the stored quarantine state.
+	origin := "store"
+	if githubRepoPrivate(r.Context(), client, token, repository) {
+		origin = "github-private"
+	}
 	var artifactID uuid.UUID
 	var quarantineState string
 	err = s.pool.QueryRow(r.Context(), `
 		WITH artifact AS (
 			INSERT INTO artifacts (sha256, filename, bundle_identifier, version, platform, quarantine_state, source)
-			VALUES ($1, $2, $3, $4, $5, 'quarantined', 'store')
+			VALUES ($1, $2, $3, $4, $5, 'quarantined', $10)
 			ON CONFLICT (sha256) DO UPDATE SET filename = EXCLUDED.filename
 			RETURNING id, quarantine_state
 		), origin AS (
@@ -1320,7 +1357,7 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 		)
 		SELECT id, quarantine_state FROM artifact`,
 		sha256Hex, filename, meta.BundleIdentifier, meta.Version, meta.Platform,
-		req.DeviceID, repository, assetPattern, req.Mode).Scan(&artifactID, &quarantineState)
+		req.DeviceID, repository, assetPattern, req.Mode, origin).Scan(&artifactID, &quarantineState)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "artifact database upsert failed")
 		return
@@ -1489,6 +1526,10 @@ func (s *Server) handleStoreSourceJSON(w http.ResponseWriter, r *http.Request) {
 
 	var altApps []AltApp
 	for _, app := range apps {
+		// This list needs no login, and it is for iPhone apps.
+		if app.Private || app.Platform == "tvos" {
+			continue
+		}
 		var versions []AltVersion
 		for _, v := range app.Versions {
 			dlURL := v.DownloadURL
@@ -1551,6 +1592,7 @@ func (s *Server) handleStoreSourceJSON(w http.ResponseWriter, r *http.Request) {
 		       bundle_identifier, imported_at
 		FROM artifacts
 		WHERE quarantine_state = 'approved'
+		  AND COALESCE(source, '') NOT IN ('github-private', 'github-auto-private')
 		  AND bundle_identifier IS NOT NULL AND bundle_identifier <> ''
 		ORDER BY imported_at DESC`)
 	if ownErr == nil {

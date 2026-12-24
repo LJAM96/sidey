@@ -201,7 +201,7 @@ func (s *Server) resolveUpdateArtifact(ctx context.Context, deploymentID, source
 		FROM artifacts
 		WHERE bundle_identifier = $1 AND COALESCE(platform, '') = $2
 		  AND quarantine_state = 'approved' AND id <> $3
-		  AND (source IS DISTINCT FROM 'github-auto' OR EXISTS (
+		  AND (COALESCE(source, '') NOT IN ('github-auto', 'github-auto-private') OR EXISTS (
 			SELECT 1 FROM github_update_sources g WHERE g.deployment_id = $4 AND g.artifact_id = artifacts.id
 		  ))`, bundle, platform, sourceID, deploymentID)
 	if err != nil {
