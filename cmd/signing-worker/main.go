@@ -609,6 +609,7 @@ func runSignJob(cfg config, agentKey, jobID string, deviceID *string, rawParams 
 			}
 		}
 		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
+		noteIdentityRefused(cfg, details)
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
@@ -713,6 +714,7 @@ func runExportP12Job(cfg config, agentKey, jobID string, rawParams json.RawMessa
 			details = result.Error
 		}
 		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
+		noteIdentityRefused(cfg, details)
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)
@@ -811,6 +813,11 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "other", err.Error(), nil)
 		return
 	}
+	// A person started this job, so they can enter the code Apple asks a new
+	// computer for.
+	if err := replaceRefusedIdentity(cfg); err != nil {
+		log.Printf("job %s: could not replace the refused anisette identity: %v", jobID, err)
+	}
 	if err := decryptState(cfg.agentStateDir, cfg.stateRuntime); err != nil {
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, "certificate",
 			"state decrypt failed: "+err.Error(), nil)
@@ -828,6 +835,7 @@ func runAppIDsJob(cfg config, agentKey, jobID string, rawParams json.RawMessage)
 			details = result.Error
 		}
 		log.Printf("job %s: Apple tool failed (%s): %s", jobID, category, redactFailure(details))
+		noteIdentityRefused(cfg, details)
 		category, details = publicSigningFailure(category, details)
 		appleGate.noteRun(false, category == "auth" || category == "apple_unavailable")
 		postJobStatus(cfg, agentKey, jobID, "failed", nil, category, details, nil)

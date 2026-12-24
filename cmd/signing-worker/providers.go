@@ -98,9 +98,48 @@ func availableProvider(providers []string, timeout time.Duration) (string, error
 	return "", errors.New("anisette providers unavailable")
 }
 
+// Apple's error for "possible environment mismatch": it no longer accepts the
+// simulated Mac that Sidey signs in from. Retrying with the same one keeps
+// failing; a new one works, but Apple then asks for a verification code.
+const identityRefusedCode = "-29004"
+
+const identityRefusedFile = "anisette_identity_refused"
+
+func noteIdentityRefused(cfg config, details string) {
+	if !strings.Contains(details, identityRefusedCode) {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(cfg.agentStateDir, identityRefusedFile), nil, 0o600); err != nil {
+		log.Printf("could not record the refused anisette identity: %v", err)
+	}
+}
+
+// replaceRefusedIdentity forgets the simulated Mac if Apple refused it, so the
+// next sign-in creates a new one. Signing certificates are kept. Unattended
+// jobs must not call this: nobody would be there to enter the code.
+func replaceRefusedIdentity(cfg config) error {
+	flag := filepath.Join(cfg.agentStateDir, identityRefusedFile)
+	if _, err := os.Stat(flag); err != nil {
+		return nil
+	}
+	states, err := filepath.Glob(filepath.Join(cfg.agentStateDir, "state", "ani_state*"))
+	if err != nil {
+		return err
+	}
+	for _, state := range states {
+		if err := os.Remove(state); err != nil {
+			return err
+		}
+	}
+	log.Print("Apple refused the previous anisette identity; signing in as a new one")
+	return os.Remove(flag)
+}
+
 func publicSigningFailure(category, details string) (string, string) {
 	details = strings.ToLower(details)
 	switch {
+	case strings.Contains(details, identityRefusedCode):
+		return "auth", "Apple no longer accepts the simulated Mac that Sidey signs in from (error -29004). In Settings, connect the account again; Apple will send a new code."
 	case category == "apple_unavailable",
 		strings.Contains(details, "grand") && (strings.Contains(details, "503") || strings.Contains(details, "429")):
 		return "apple_unavailable", "Apple sign-in is temporarily unavailable. Sidey will retry with backoff."

@@ -1,5 +1,9 @@
 # Sidey production readiness
 
+> **Status, 24 December 2026.** Everything below the line is the November plan and is kept for reference. Since then the signer moved to `isideload` 0.6.4, Apple TV pairing, install and scheduled renewal have run on real hardware, and the iPhone is paired and reachable. Still open: the first iPhone install on this release, and three renewals in a row without help. See [release gates](release-gates.md) and the [December tool review](research/2026-12-tool-review.md).
+
+---
+
 Review baseline is `ee029aa` on `main`, checked on 28 November 2026. The repository records earlier VPS testing and the GitHub release list is empty. The proposed first release is a private self-hosted deployment. The immediate work is to establish a reproducible Apple sign-in and install path, close the deployment exposure, and prove that scheduled refresh preserves installed app data. [Original plan](../plan.md), [Sidey releases](https://github.com/LJAM96/sidey/releases)
 
 ## Findings

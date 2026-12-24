@@ -44,6 +44,7 @@ func TestSigningFailuresNameTheRightCause(t *testing.T) {
 		{"apple_unavailable", "Received error response from grandslam 503", "apple_unavailable"},
 		{"anisette", "Failed to provision", "network"},
 		{"auth", "wrong password", "auth"},
+		{"other", "Auth error -29004: possible environment mismatch", "auth"},
 		{"provisioning", "Not enough available app IDs", "provisioning"},
 		{"certificate", "limit reached; anisette ok", "certificate"},
 	} {
@@ -116,4 +117,34 @@ func TestUnattendedJobsKeepTheTrustedProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("sign", up.URL) // no longer configured
+}
+
+func TestRefusedIdentityIsReplacedOnlyWhenAppleRefused(t *testing.T) {
+	cfg := config{agentStateDir: t.TempDir()}
+	identity := filepath.Join(cfg.agentStateDir, "state", "ani_state_abc")
+	certificate := filepath.Join(cfg.agentStateDir, "state", "team", "key")
+	for _, path := range []string{identity, certificate} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
+
+	noteIdentityRefused(cfg, "Auth error -22406: wrong password")
+	if err := replaceRefusedIdentity(cfg); err != nil || !exists(identity) {
+		t.Fatalf("identity dropped for an unrelated error: %v", err)
+	}
+	noteIdentityRefused(cfg, "Auth error -29004: possible environment mismatch")
+	if !exists(identity) {
+		t.Fatal("identity dropped before a person reconnected")
+	}
+	if err := replaceRefusedIdentity(cfg); err != nil || exists(identity) || !exists(certificate) {
+		t.Fatalf("identity kept or certificate lost: %v", err)
+	}
+	if exists(filepath.Join(cfg.agentStateDir, identityRefusedFile)) {
+		t.Fatal("the next sign-in would discard the new identity")
+	}
 }
