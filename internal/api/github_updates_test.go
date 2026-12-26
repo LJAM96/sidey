@@ -121,6 +121,38 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		t.Fatalf("release refresh scheduling: %d, %v", n, err)
 	}
 
+	// A copy downloaded by hand must not hold up auto-update; a rejected one must.
+	for _, tc := range []struct{ version, before, after string }{
+		{"2.1.0", "quarantined", "approved"}, {"2.2.0", "rejected", "rejected"},
+	} {
+		assetID++
+		ipa = testIPAVersion(t, bundle, "iPhoneOS", tc.version)
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO artifacts (sha256, filename, bundle_identifier, version, platform, quarantine_state, source)
+			SELECT $1, 'manual.ipa', bundle_identifier, $2, platform, $3, 'store' FROM artifacts WHERE id = $4
+			RETURNING id`, fmt.Sprintf("%x", sha256.Sum256(ipa)), tc.version, tc.before, staged).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		poll()
+		var state, note string
+		if err := pool.QueryRow(ctx, `
+			SELECT a.quarantine_state, g.last_error FROM github_update_sources g
+			JOIN artifacts a ON a.id = $2 WHERE g.deployment_id = $1`, deployment, id).Scan(&state, &note); err != nil {
+			t.Fatal(err)
+		}
+		if state != tc.after || (note == "") != (tc.after == "approved") {
+			t.Fatalf("%s copy became %s, note %q", tc.before, state, note)
+		}
+		found, _, _, ok := server.resolveUpdateArtifact(ctx, deployment, source)
+		if (ok && found == id) != (tc.after == "approved") {
+			t.Fatalf("%s copy: selected %t", tc.before, ok && found == id)
+		}
+		if _, _, _, ok := server.resolveUpdateArtifact(ctx, other, source); ok {
+			t.Fatal("another deployment selected the approved copy")
+		}
+	}
+
 	assetID++
 	ipa = testIPAVersion(t, "com.example.WrongApp", "iPhoneOS", "3.0.0")
 	poll()
@@ -134,7 +166,7 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		t.Fatal("wrong bundle was not rejected")
 	}
 	poll()
-	if downloads != 2 {
+	if downloads != 4 {
 		t.Fatal("redownloaded rejected bytes")
 	}
 

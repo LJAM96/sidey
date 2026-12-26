@@ -298,10 +298,16 @@ func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSourc
 	}
 	var id uuid.UUID
 	var state string
+	// Turning on auto-update for this repository is the approval. It also
+	// covers a copy the operator downloaded earlier that still awaits review,
+	// but never one they rejected. Such a copy becomes an auto-update import,
+	// so other deployments still have to opt in to the repository themselves.
 	err = tx.QueryRow(ctx, `
 		INSERT INTO artifacts (sha256, filename, bundle_identifier, version, build_number, platform, quarantine_state, source)
 		VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7)
-		ON CONFLICT (sha256) DO UPDATE SET sha256 = EXCLUDED.sha256
+		ON CONFLICT (sha256) DO UPDATE SET
+			source = CASE artifacts.quarantine_state WHEN 'quarantined' THEN EXCLUDED.source ELSE artifacts.source END,
+			quarantine_state = CASE artifacts.quarantine_state WHEN 'quarantined' THEN 'approved' ELSE artifacts.quarantine_state END
 		RETURNING id, quarantine_state`,
 		sum, asset.Name, meta.BundleIdentifier, meta.Version, meta.BuildNumber, meta.Platform, origin).Scan(&id, &state)
 	if err != nil {
@@ -309,7 +315,7 @@ func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSourc
 	}
 	message := ""
 	if state != "approved" {
-		message = "This IPA already exists in the library and needs manual approval."
+		message = "This IPA was rejected in the library, so it will not be installed."
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE github_update_sources SET artifact_id = $2, last_asset_id = $3, last_checked_at = now(), last_error = $4
