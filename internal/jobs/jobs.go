@@ -830,14 +830,20 @@ func (s *Service) applyCompletedRefresh(ctx context.Context, tx pgx.Tx, job *Job
 		return nil
 	}
 
+	// A due time set while this refresh ran means a new release arrived that
+	// it may not have installed: leave it due. The refresh that follows
+	// starts after that time, so this cannot repeat.
 	nextDue := newExpiry.Add(-s.refreshLead)
 	if _, err := tx.Exec(ctx, `
 		UPDATE deployments SET
-			next_refresh_due_at = $2,
+			next_refresh_due_at = CASE
+				WHEN next_refresh_due_at <= now()
+				 AND next_refresh_due_at > (SELECT started_at FROM jobs WHERE id = $3)
+				THEN next_refresh_due_at ELSE $2 END,
 			last_refresh_at = now(),
 			last_refresh_result = 'ok',
 			last_refresh_error = NULL
-		WHERE id = $1`, deploymentID, nextDue); err != nil {
+		WHERE id = $1`, deploymentID, nextDue, job.ID); err != nil {
 		return err
 	}
 	// The completed refresh names the exact signed artifact installed

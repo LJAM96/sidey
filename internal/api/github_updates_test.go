@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"sidey/internal/jobs"
 	"sidey/internal/scheduler"
 )
 
@@ -174,6 +175,44 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		}
 	}
 
+	// A release that arrives during a refresh is installed by the next one,
+	// and that one does not ask for yet another.
+	agent := serverAgentID(t, key)
+	start := func() uuid.UUID {
+		t.Helper()
+		claimed, err := server.jobs.Claim(ctx, agent, []uuid.UUID{device}, []string{"refresh"}, 1)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("claim refresh: %d, %v", len(claimed), err)
+		}
+		if _, err := server.jobs.Update(ctx, agent, claimed[0].ID, jobs.UpdateRequest{State: jobs.StateInProgress}); err != nil {
+			t.Fatal(err)
+		}
+		return claimed[0].ID
+	}
+	finish := func(id uuid.UUID, wantPending int) {
+		t.Helper()
+		result, _ := json.Marshal(map[string]any{"verified": true, "profile_expiry_at": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)})
+		if _, err := server.jobs.Update(ctx, agent, id, jobs.UpdateRequest{State: jobs.StateCompleted, Result: result}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sched.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var pending int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE job_type = 'refresh' AND state = 'pending'`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending != wantPending {
+			t.Fatalf("%d refreshes pending after one finished, want %d", pending, wantPending)
+		}
+	}
+	running := start()
+	assetID++
+	ipa = testIPAVersion(t, bundle, "iPhoneOS", "2.3.0")
+	poll()
+	finish(running, 1)
+	finish(start(), 0)
+
 	assetID++
 	ipa = testIPAVersion(t, "com.example.WrongApp", "iPhoneOS", "3.0.0")
 	poll()
@@ -187,7 +226,7 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		t.Fatal("wrong bundle was not rejected")
 	}
 	poll()
-	if downloads != 4 {
+	if downloads != 5 {
 		t.Fatal("redownloaded rejected bytes")
 	}
 

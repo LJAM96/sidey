@@ -323,8 +323,13 @@ func (s *Server) stageGitHubUpdate(ctx context.Context, source githubUpdateSourc
 		return errors.New("could not associate GitHub IPA with deployment")
 	}
 	if state == "approved" {
+		// A refresh that is already running may have chosen the old version,
+		// so ask for another one after it. Otherwise one that is due suffices.
 		if _, err := tx.Exec(ctx, `
-			UPDATE deployments SET next_refresh_due_at = LEAST(next_refresh_due_at, now())
+			UPDATE deployments SET next_refresh_due_at = CASE WHEN EXISTS (
+				SELECT 1 FROM jobs WHERE job_type = 'refresh' AND state IN ('claimed', 'in_progress')
+				  AND parameters->>'deployment_id' = deployments.id::text
+			) THEN now() ELSE LEAST(next_refresh_due_at, now()) END
 			WHERE id = $1 AND last_refresh_result IS DISTINCT FROM 'attention'`, source.deployment); err != nil {
 			return errors.New("could not schedule GitHub update")
 		}
