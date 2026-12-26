@@ -121,6 +121,14 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		t.Fatalf("release refresh scheduling: %d, %v", n, err)
 	}
 
+	// That refresh finishes, and another release arrives on the same day.
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET state = 'completed' WHERE job_type = 'refresh'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE deployments SET next_refresh_due_at = now() + interval '5 days' WHERE id = $1`, deployment); err != nil {
+		t.Fatal(err)
+	}
+
 	// A copy downloaded by hand must not hold up auto-update; a rejected one must.
 	for _, tc := range []struct{ version, before, after string }{
 		{"2.1.0", "quarantined", "approved"}, {"2.2.0", "rejected", "rejected"},
@@ -150,6 +158,19 @@ func TestGitHubReleaseSchedulesOptedInDeployment(t *testing.T) {
 		}
 		if _, _, _, ok := server.resolveUpdateArtifact(ctx, other, source); ok {
 			t.Fatal("another deployment selected the approved copy")
+		}
+	}
+
+	for range 2 { // repeated ticks must not add a second job
+		if _, err := sched.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var pending int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE job_type = 'refresh' AND state = 'pending'`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending != 1 {
+			t.Fatalf("second release of the day has %d pending refreshes, want 1", pending)
 		}
 	}
 

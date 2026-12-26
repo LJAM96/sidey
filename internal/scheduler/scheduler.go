@@ -213,11 +213,11 @@ func (s *Service) markUnrefreshable(ctx context.Context) error {
 }
 
 // tick inspects due deployments and enqueues one refresh job per refresh
-// cycle. The idempotency key is derived from the deployment, the due date
+// cycle. The idempotency key is derived from the deployment, the due time
 // and the profile expiry date, so retries and repeated ticks never duplicate
-// work within a cycle, while a completed refresh (which advances the expiry
-// and therefore the key) starts a new cycle even if the next due date falls
-// on the same calendar day.
+// work within a cycle, while a completed refresh (which moves the due time
+// and therefore the key) starts a new cycle even if the deployment becomes
+// due again on the same calendar day.
 //
 // A dead refresh job holds its cycle's idempotency key forever (the due and
 // expiry dates never advance), which would silently starve the deployment of
@@ -267,9 +267,11 @@ func (s *Service) tick(ctx context.Context) (int, error) {
 // The job carries the authoritative workflow context (source IPA, previous
 // derivative, Apple account) so no later stage has to guess it.
 func (s *Service) createRefreshJob(ctx context.Context, d dueDeployment) int {
-	dueDay := d.DueAt.UTC().Format("2006-01-02")
+	// The exact due time, not the day: a new release can make a deployment
+	// due again on the day it was last refreshed.
+	due := d.DueAt.UTC().Format(time.RFC3339Nano)
 	expiryDay := d.ExpiryAt.UTC().Format("2006-01-02")
-	key := fmt.Sprintf("refresh:%s:%s:%s", d.ID, dueDay, expiryDay)
+	key := fmt.Sprintf("refresh:%s:%s:%s", d.ID, due, expiryDay)
 	params, err := refreshParams(d)
 	if err != nil {
 		s.logger.Warn("refresh params marshal failed", "deployment", d.ID, "error", err)
