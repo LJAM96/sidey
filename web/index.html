@@ -798,6 +798,9 @@
     <div id="storeGrid" class="store-grid">
       <div class="text-muted" style="grid-column: 1/-1; padding:20px; text-align:center;">Fetching catalog from sources...</div>
     </div>
+    <div style="text-align:center; margin-top:14px;">
+      <button id="storeShowMore" class="btn" type="button" style="display:none;" onclick="showMoreStoreApps()">Show more</button>
+    </div>
 
     <!-- Hidden sideload wizard: shown when a store app or .ipa is installed -->
     <div id="sideloadPanel" style="display:none; margin-top:18px; border-top:1px dashed var(--surface-border); padding-top:18px;">
@@ -1062,7 +1065,7 @@
       <button style="background:none; border:none; color:var(--text-muted); font-size:22px; cursor:pointer;" onclick="closeAddSourceModal()">&times;</button>
     </div>
     <p style="font-size:12px; color:var(--text-secondary); margin-bottom:14px;">
-      Enter an AltStore JSON source URL (e.g. <code>https://apps.altstore.io</code>) or a public GitHub repository (e.g. <code>utmapp/UTM</code>).
+      Enter an AltStore JSON source URL (e.g. <code>https://apps.altstore.io</code>) or a GitHub repository (e.g. <code>utmapp/UTM</code>). Private repositories need a token, below.
     </p>
     <form id="addSourceForm" class="account-form">
       <div>
@@ -1076,6 +1079,22 @@
       <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:10px;">
         <button type="button" class="btn" onclick="closeAddSourceModal()">Cancel</button>
         <button type="submit" class="btn btn-primary">Add Source</button>
+      </div>
+    </form>
+    <form id="githubTokenForm" class="account-form" style="margin-top:18px; border-top:1px solid var(--surface-border); padding-top:16px;">
+      <div style="font-size:14px; font-weight:600;">Private GitHub repositories</div>
+      <p id="githubTokenInfo" style="font-size:12px; color:var(--text-secondary);">
+        <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">Create a fine-grained token</a>
+        for only the repositories you need, with <strong>Contents: Read-only</strong>. Save it here, then add the repository above.
+      </p>
+      <div>
+        <label class="input-label" for="githubToken">GitHub token</label>
+        <input type="password" id="githubToken" class="input-field" placeholder="github_pat_…" autocomplete="off" required>
+      </div>
+      <p id="githubTokenStatus" role="status" style="font-size:12px;"></p>
+      <div style="display:flex; justify-content:flex-end; gap:10px;">
+        <button type="button" class="btn" id="removeGithubToken" style="display:none;">Remove token</button>
+        <button type="submit" class="btn btn-primary" id="saveGithubToken">Save token</button>
       </div>
     </form>
   </div>
@@ -2063,14 +2082,24 @@ async function fetchStoreApps(forceRefresh = false) {
         (srcData.sources || []).map(s => `<option value="${s.name}">${s.name} (${s.type})</option>`).join("");
     }
 
-    renderStoreApps(storeAppsList);
+    filterStoreApps();
     fetchUpdates();
   } catch(e) {
     grid.innerHTML = `<div class="text-muted" style="grid-column: 1/-1; padding:20px; text-align:center;">Failed to load store: ${e.message}</div>`;
   }
 }
 
-function filterStoreApps() {
+// Drawing the whole catalog at once makes the page slow.
+const STORE_PAGE_SIZE = 24;
+let storeLimit = STORE_PAGE_SIZE;
+
+function showMoreStoreApps() {
+  storeLimit += STORE_PAGE_SIZE;
+  filterStoreApps(true);
+}
+
+function filterStoreApps(keepLimit = false) {
+  if (!keepLimit) storeLimit = STORE_PAGE_SIZE;
   const query = document.getElementById("storeSearch").value.toLowerCase().trim();
   const sourceFilter = document.getElementById("storeSourceFilter").value;
 
@@ -2086,12 +2115,16 @@ let selectedAppVersions = {};
 
 function renderStoreApps(apps) {
   const grid = document.getElementById("storeGrid");
+  const more = document.getElementById("storeShowMore");
+  const remaining = apps.length - storeLimit;
+  more.style.display = remaining > 0 ? "" : "none";
+  more.textContent = `Show more (${remaining} left)`;
   if (apps.length === 0) {
     grid.innerHTML = `<div class="text-muted" style="grid-column: 1/-1; padding:20px; text-align:center;">No apps found matching your search.</div>`;
     return;
   }
 
-  grid.innerHTML = apps.map(a => {
+  grid.innerHTML = apps.slice(0, storeLimit).map(a => {
     const versions = (a.versions && a.versions.length > 0) ? a.versions : [{
       version: a.version || '1.0',
       channel: a.channel || 'stable',
@@ -2142,7 +2175,7 @@ function renderStoreApps(apps) {
       <div class="store-card" id="card-${a.id}">
         <div>
           <div class="store-card-header">
-            <img class="store-icon" src="${httpsURL(a.icon_url) || 'data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'">
+            <img class="store-icon" loading="lazy" decoding="async" src="${httpsURL(a.icon_url) || 'data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2244%22 height=%2244%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23647082%22 stroke-width=%222%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2218%22 rx=%224%22/></svg>'">
             <div class="store-info">
               <div class="store-app-name" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</div>
               <div class="store-app-dev">${escapeHtml(a.developer || 'Developer')} • <span class="badge badge-neutral" style="font-size:9px; padding:1px 5px;">${escapeHtml(a.source)}</span></div>
@@ -2160,7 +2193,7 @@ function renderStoreApps(apps) {
 
 function changeAppVersion(appId, versionIdx) {
   selectedAppVersions[appId] = parseInt(versionIdx, 10);
-  filterStoreApps();
+  filterStoreApps(true);
 }
 
 async function installStoreApp(appId, mode) {
@@ -2381,10 +2414,53 @@ document.getElementById("installLcForm").onsubmit = async (e) => {
 // -------------------------------------------------------------
 function openAddSourceModal() {
   document.getElementById("addSourceModal").style.display = "flex";
+  void githubToken();
 }
 function closeAddSourceModal() {
   document.getElementById("addSourceModal").style.display = "none";
+  document.getElementById("githubToken").value = "";
 }
+
+// The server checks the token with GitHub and never sends it back.
+async function githubToken(method = "GET") {
+  const input = document.getElementById("githubToken");
+  const status = document.getElementById("githubTokenStatus");
+  const save = document.getElementById("saveGithubToken");
+  const remove = document.getElementById("removeGithubToken");
+  save.disabled = remove.disabled = true;
+  status.textContent = method === "PUT" ? "Checking with GitHub…" : "";
+  try {
+    const options = { method };
+    if (method === "PUT") {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify({ token: input.value.trim() });
+    }
+    const res = await apiFetch("/api/v1/admin/github-token", options);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    const until = body.expires_at ? `, until ${new Date(body.expires_at).toLocaleDateString()}` : "";
+    status.textContent = body.configured ? `Reading private repositories as ${body.login}${until}.`
+      : method === "DELETE" ? "Token removed." : "";
+    save.textContent = body.configured ? "Replace token" : "Save token";
+    remove.style.display = body.configured ? "" : "none";
+    if (method !== "GET") {
+      input.value = "";
+      fetchStoreApps(true);
+    }
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    save.disabled = remove.disabled = false;
+  }
+}
+
+document.getElementById("githubTokenForm").onsubmit = (e) => {
+  e.preventDefault();
+  void githubToken("PUT");
+};
+document.getElementById("removeGithubToken").onclick = () => {
+  if (confirm("Remove the GitHub token? Private apps will stop updating.")) void githubToken("DELETE");
+};
 
 document.getElementById("addSourceForm").onsubmit = async (e) => {
   e.preventDefault();

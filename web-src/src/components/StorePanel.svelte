@@ -39,6 +39,10 @@
 
   const filtered = $derived(filterApps(apps, query, sourceFilter));
 
+  // Drawing the whole catalog at once makes the page slow.
+  const pageSize = 24;
+  let limit = $state(pageSize);
+
   async function load() {
     loadError = null;
     try {
@@ -247,8 +251,8 @@
   </details>
 
   <div class="row">
-    <input bind:value={query} placeholder="Search apps…" aria-label="Search apps" />
-    <select bind:value={sourceFilter} aria-label="Source filter">
+    <input bind:value={query} oninput={() => (limit = pageSize)} placeholder="Search apps…" aria-label="Search apps" />
+    <select bind:value={sourceFilter} onchange={() => (limit = pageSize)} aria-label="Source filter">
       <option value="all">All sources</option>
       {#each sources as s (s.id ?? s.name)}
         <option value={s.name}>{s.name} ({s.type})</option>
@@ -295,12 +299,12 @@
     <p class="muted">No apps found matching your search.</p>
   {:else}
     <div class="grid">
-      {#each filtered as app (app.id)}
+      {#each filtered.slice(0, limit) as app (app.id)}
         {@const versions = appVersions(app)}
         {@const ver = activeVersion(app, selectedVersions)}
         <div class="app-card">
           <div class="app-head">
-            {#if isHttpsUrl(app.icon_url)}<img class="icon" src={app.icon_url} alt="" />{/if}
+            {#if isHttpsUrl(app.icon_url)}<img class="icon" src={app.icon_url} alt="" loading="lazy" decoding="async" />{/if}
             <div>
               <div class="app-name">{app.name}</div>
               <div class="muted">{app.developer ?? "Developer"} · {app.source ?? ""}</div>
@@ -344,6 +348,9 @@
         </div>
       {/each}
     </div>
+    {#if filtered.length > limit}
+      <div class="more"><button class="btn" onclick={() => (limit += pageSize)}>Show more ({filtered.length - limit} left)</button></div>
+    {/if}
   {/if}
   {#if message}<p class="message" role="status">{message}</p>{/if}
 </section>
@@ -357,6 +364,7 @@
   .add-source summary { cursor: pointer; font-weight: 600; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .more { text-align: center; margin-top: 12px; }
   .app-card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; }
   .app-head { display: flex; gap: 10px; align-items: center; }
   .icon { width: 44px; height: 44px; border-radius: 10px; }
