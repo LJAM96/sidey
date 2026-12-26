@@ -160,7 +160,7 @@ func (s *Server) syncGitHubUpdates(ctx context.Context, client *http.Client) err
 		release githubRelease
 		err     error
 	}
-	token := loadGitHubCredential().Token
+	token := s.githubToken(ctx)
 	releases := make(map[string]listing)
 	for _, source := range sources {
 		if ctx.Err() != nil {

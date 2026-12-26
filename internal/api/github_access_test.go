@@ -154,7 +154,7 @@ func TestGitHubTokenIsOnlyUsedForAddedRepositories(t *testing.T) {
 	if err := server.saveCustomSources([]StoreSource{{ID: "a", Type: "github", URL: "me/secret/releases"}}); err != nil {
 		t.Fatal(err)
 	}
-	if server.githubTokenForSource("Me/Secret") == "" || server.githubTokenForSource("me/other") != "" {
+	if server.githubTokenForSource(t.Context(), "Me/Secret") == "" || server.githubTokenForSource(t.Context(), "me/other") != "" {
 		t.Fatal("token offered for the wrong repository")
 	}
 }

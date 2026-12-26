@@ -14,7 +14,7 @@ Status: Phase A definition. Revise during Phase M (security hardening) and whene
 | Signed derivatives | artifact store cache | Tampered applications installed on devices |
 | Web session credentials | control plane | Full administrative access |
 | Job queue and audit log | PostgreSQL | Obfuscating unauthorised actions |
-| GitHub App credentials (post-v1) | control plane | Private repository access |
+| GitHub access (GitHub App sign-in or pasted token) | control plane, private file on the signing-state volume | Read-only access to the selected private repositories |
 | LiveContainer guest manifests (Phase L) | device service + device Documents | Unauthorised guest installs/removals on devices |
 | Backup archives | storage volumes | Offline disclosure of everything above |
 

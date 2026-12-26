@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { apiFetch, fetchStatus, fetchTable } from "../lib/api";
   import type { AppleAccount } from "../lib/accounts";
-  import { addStoreSource, githubToken, type GithubTokenStatus } from "../lib/livecontainer";
+  import { addStoreSource, connectGithub, githubToken, type GithubCode, type GithubTokenStatus } from "../lib/livecontainer";
   import {
     activeVersion,
     appVersions,
@@ -164,23 +164,52 @@
 
   let token = $state<GithubTokenStatus>({ configured: false });
   let newToken = $state("");
+  let tokenLoaded = $state(false);
   let tokenBusy = $state(false);
+  let clientId = $state("");
+  let code = $state<GithubCode | null>(null);
+  let attempt = 0; // a newer action, or leaving the page, stops the waiting
+  onDestroy(() => attempt++);
   let tokenMessage = $state<string | null>(null);
 
   async function changeToken(change?: { token: string } | "remove") {
+    attempt++;
+    code = null;
     tokenBusy = true;
     tokenMessage = null;
     try {
       token = await githubToken(change);
+      clientId = token.client_id ?? "";
+      tokenLoaded = true;
       newToken = "";
       if (change) {
-        tokenMessage = token.configured ? "Token saved. You can now add your private repository." : "Token removed.";
+        tokenMessage = token.configured ? "Token saved. You can now add your private repository." : "Disconnected.";
         await load();
       }
     } catch (err) {
       tokenMessage = err instanceof Error ? err.message : String(err);
     } finally {
       tokenBusy = false;
+    }
+  }
+
+  async function connect() {
+    const mine = ++attempt;
+    code = null;
+    tokenMessage = "Asking GitHub for a code…";
+    try {
+      const result = await connectGithub(clientId, (c) => {
+        code = c;
+        tokenMessage = null;
+      }, () => mine === attempt);
+      if (!result) return;
+      token = result;
+      tokenMessage = "Connected. You can now add your private repository.";
+      await load();
+    } catch (err) {
+      if (mine === attempt) tokenMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (mine === attempt) code = null;
     }
   }
 
@@ -226,27 +255,62 @@
       </button>
     </form>
     <h3>Private GitHub repositories</h3>
-    {#if token.configured}
-      <p>
-        Reading private repositories as <strong>{token.login}</strong>{#if token.expires_at}, until {new Date(token.expires_at).toLocaleDateString()}{/if}.
-        <button class="btn" disabled={tokenBusy} onclick={() => confirm("Remove the GitHub token? Private apps will stop updating.") && void changeToken("remove")}>Remove token</button>
+    <p>
+      {#if token.needs_install}
+        Connected as <strong>{token.login}</strong>, but your GitHub App is not installed yet. Open it on GitHub, choose <strong>Install App</strong> and select the repositories.
+      {:else if token.configured}
+        Reading private repositories as <strong>{token.login || "your GitHub account"}</strong>{#if token.expires_at}, until {new Date(token.expires_at).toLocaleDateString()}{/if}.
+      {:else if token.reconnect}
+        The GitHub sign-in has ended. Connect again to keep private apps updating.
+      {:else}
+        Not connected.
+      {/if}
+    </p>
+    {#if code}
+      <p role="status">
+        Enter <strong class="code">{code.user_code}</strong> at
+        <a href={code.verification_uri} target="_blank" rel="noreferrer">github.com/login/device</a>. Sidey is waiting for you to approve it.
       </p>
-    {:else}
+    {/if}
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        void connect();
+      }}
+    >
+      <details open={tokenLoaded && !token.client_id}>
+        <summary>One-time setup</summary>
+        <ol>
+          <li><a href="https://github.com/settings/apps/new?public=false&amp;webhook_active=false&amp;contents=read&amp;url=https%3A%2F%2Fgithub.com" target="_blank" rel="noreferrer">Register a GitHub App</a>. Give it any name, tick <strong>Enable Device Flow</strong> and create it.</li>
+          <li>On the app's page choose <strong>Install App</strong> and select the repositories Sidey may read.</li>
+          <li>Copy the app's <strong>Client ID</strong> here.</li>
+        </ol>
+        <div class="row"><input bind:value={clientId} autocomplete="off" spellcheck="false" placeholder="Iv23li…" aria-label="GitHub App Client ID" /></div>
+      </details>
+      <div class="row">
+        <button class="btn-primary" type="submit">{token.configured && token.app ? "Reconnect GitHub" : "Connect GitHub"}</button>
+        {#if token.configured || token.reconnect}
+          <button class="btn" type="button" disabled={tokenBusy} onclick={() => confirm("Disconnect GitHub? Private apps will stop updating.") && void changeToken("remove")}>Disconnect</button>
+        {/if}
+      </div>
+    </form>
+    <details>
+      <summary>Use a token instead</summary>
       <p>
         <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">Create a fine-grained token</a>
         for only the repositories you need, with <strong>Contents: Read-only</strong>.
       </p>
-    {/if}
-    <form
-      class="row"
-      onsubmit={(e) => {
-        e.preventDefault();
-        void changeToken({ token: newToken });
-      }}
-    >
-      <input type="password" autocomplete="off" bind:value={newToken} placeholder="github_pat_…" aria-label="GitHub token" required />
-      <button class="btn" type="submit" disabled={tokenBusy}>{token.configured ? "Replace token" : "Save token"}</button>
-    </form>
+      <form
+        class="row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void changeToken({ token: newToken });
+        }}
+      >
+        <input type="password" autocomplete="off" bind:value={newToken} placeholder="github_pat_…" aria-label="GitHub token" required />
+        <button class="btn" type="submit" disabled={tokenBusy}>Save token</button>
+      </form>
+    </details>
     {#if tokenMessage}<p role="status">{tokenMessage}</p>{/if}
   </details>
 
@@ -364,6 +428,8 @@
   .add-source summary { cursor: pointer; font-weight: 600; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .code { font-family: ui-monospace, monospace; font-size: 18px; user-select: all; }
+  ol { margin: 8px 0; padding-left: 20px; }
   .more { text-align: center; margin-top: 12px; }
   .app-card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; }
   .app-head { display: flex; gap: 10px; align-items: center; }

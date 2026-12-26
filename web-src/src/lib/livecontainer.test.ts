@@ -5,6 +5,7 @@ import {
   buildAutoUpdatePayload,
   buildLcInstallPayload,
   buildP12PushPayload,
+  connectGithub,
   downloadCertificate,
   installLiveContainer,
   normalizeGithubRepo,
@@ -194,5 +195,34 @@ describe("API calls", () => {
         json: async () => ({ error: "no cert yet" }),
       }) as any;
     await expect(downloadCertificate("acc-1", "L", fetcher)).rejects.toThrow("no cert yet");
+  });
+});
+
+describe("connectGithub", () => {
+  const reply = (body: unknown, ok = true) => ({ ok, status: ok ? 200 : 422, json: async () => body }) as unknown as Response;
+  const start = { user_code: "WDJB-MJHT", verification_uri: "https://github.com/login/device", interval: 5 };
+
+  it("waits as long as asked, survives a dropped connection and returns the result", async () => {
+    const answers = [
+      () => reply(start),
+      () => reply({ pending: true, interval: 10 }),
+      () => { throw new TypeError("offline"); },
+      () => reply({ configured: true, login: "me" }),
+    ];
+    const waits: number[] = [];
+    const codes: string[] = [];
+    const result = await connectGithub(" Iv23 ", (c) => codes.push(c.user_code), () => true,
+      async () => answers.shift()!(), async (s) => void waits.push(s));
+    expect(result?.login).toBe("me");
+    expect(codes).toEqual(["WDJB-MJHT"]);
+    expect(waits).toEqual([5, 10, 10]);
+  });
+
+  it("reports a refusal and stops when no longer active", async () => {
+    const refused = [reply(start), reply({ error: "declined" }, false)];
+    await expect(connectGithub("x", () => {}, () => true, async () => refused.shift()!, async () => {})).rejects.toThrow("declined");
+    let active = true;
+    const result = await connectGithub("x", () => (active = false), () => active, async () => reply(start), async () => {});
+    expect(result).toBeNull();
   });
 });

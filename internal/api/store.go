@@ -440,7 +440,7 @@ func (s *Server) handleAddStoreSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Say now if it can't be read, instead of listing nothing later.
-		token := loadGitHubCredential().Token
+		token := s.githubToken(r.Context())
 		var releases []json.RawMessage
 		status, err := githubGetJSON(r.Context(), &http.Client{Timeout: 15 * time.Second}, token, "/repos/"+repo+"/releases", &releases)
 		if err != nil {
@@ -560,7 +560,7 @@ func (s *Server) getStoreApps(ctx context.Context) []StoreApp {
 			if src.Type == "github" {
 				token := ""
 				if !src.IsDefault {
-					token = loadGitHubCredential().Token
+					token = s.githubToken(ctx)
 				}
 				apps = fetchGitHubApps(ctx, client, src, token)
 			} else {
@@ -1281,7 +1281,7 @@ func (s *Server) handleStoreInstall(w http.ResponseWriter, r *http.Request) {
 	var token string
 	var assetID int64
 	if repository != "" {
-		if token = s.githubTokenForSource(repository); token != "" {
+		if token = s.githubTokenForSource(r.Context(), repository); token != "" {
 			assetID = githubAssetID(r.Context(), client, token, repository, req.DownloadURL)
 		}
 	}

@@ -270,6 +270,51 @@ export interface GithubTokenStatus {
   configured: boolean;
   login?: string;
   expires_at?: string;
+  /** Connected through a GitHub App rather than a pasted token. */
+  app?: boolean;
+  /** The GitHub App sign-in ended and must be repeated. */
+  reconnect?: boolean;
+  needs_install?: boolean;
+  client_id?: string;
+}
+
+export interface GithubCode {
+  user_code: string;
+  verification_uri: string;
+  interval: number;
+}
+
+/**
+ * Sign in with a GitHub App: show the code, then ask until it is approved.
+ * Resolves to null when `active` turns false.
+ */
+export async function connectGithub(
+  clientId: string,
+  onCode: (code: GithubCode) => void,
+  active: () => boolean = () => true,
+  fetcher: Fetcher = defaultFetch,
+  wait: (seconds: number) => Promise<void> = (s) => new Promise((done) => setTimeout(done, s * 1000)),
+): Promise<GithubTokenStatus | null> {
+  const start = await fetcher("/api/v1/admin/github-app/connect", jsonInit({ client_id: clientId.trim() }));
+  if (!start.ok) throw new Error(await errorMessage(start));
+  const code = (await start.json()) as GithubCode;
+  if (!active()) return null;
+  onCode(code);
+  let interval = code.interval;
+  while (true) {
+    await wait(interval);
+    if (!active()) return null;
+    let res: FetchResponse;
+    try {
+      res = await fetcher("/api/v1/admin/github-app/poll", jsonInit({}));
+    } catch {
+      continue; // connection dropped; ask again
+    }
+    if (!res.ok) throw new Error(await errorMessage(res));
+    const body = (await res.json()) as GithubTokenStatus & { pending?: boolean; interval?: number };
+    if (!body.pending) return body;
+    interval = body.interval ?? interval;
+  }
 }
 
 /** Whether Sidey can read private repositories. Never includes the token. */

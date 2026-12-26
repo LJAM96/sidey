@@ -31,6 +31,9 @@ type githubCredential struct {
 	Token     string `json:"token"`
 	Login     string `json:"login"`
 	ExpiresAt string `json:"expires_at,omitempty"`
+	// Set when the token came from Connect GitHub rather than being pasted.
+	ClientID     string `json:"client_id,omitempty"`
+	RefreshToken string `json:"refresh_token,omitempty"`
 }
 
 func githubTokenPath() string {
@@ -132,9 +135,9 @@ func githubGetJSON(ctx context.Context, client *http.Client, token, path string,
 func githubAccessError(status int, repo string, hasToken bool) error {
 	switch {
 	case status == http.StatusNotFound && hasToken:
-		return fmt.Errorf("GitHub can't find %s, or the saved token has no access to it", repo)
+		return fmt.Errorf("GitHub can't find %s, or Sidey's GitHub access does not include it", repo)
 	case status == http.StatusNotFound:
-		return fmt.Errorf("GitHub can't find %s; if it is private, add a GitHub token in the App Store panel", repo)
+		return fmt.Errorf("GitHub can't find %s; if it is private, connect GitHub or add a token in the App Store panel", repo)
 	case status == http.StatusForbidden || status == http.StatusTooManyRequests:
 		return errors.New("GitHub is limiting requests; try again later")
 	}
@@ -202,13 +205,13 @@ func githubAssetID(ctx context.Context, client *http.Client, token, repo, link s
 
 // githubTokenForSource returns the token only for repositories the operator
 // added, so an install request cannot name any other repository it can read.
-func (s *Server) githubTokenForSource(repo string) string {
+func (s *Server) githubTokenForSource(ctx context.Context, repo string) string {
 	for _, source := range s.loadStoreSources() {
 		if source.Type != "github" || source.IsDefault {
 			continue
 		}
 		if name, ok := githubRepository(source.URL); ok && strings.EqualFold(name, repo) {
-			return loadGitHubCredential().Token
+			return s.githubToken(ctx)
 		}
 	}
 	return ""
@@ -217,17 +220,19 @@ func (s *Server) githubTokenForSource(repo string) string {
 func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		c := loadGitHubCredential()
-		writeJSON(w, http.StatusOK, map[string]any{"configured": c.Token != "", "login": c.Login, "expires_at": c.ExpiresAt})
+		writeJSON(w, http.StatusOK, githubStatus(loadGitHubCredential()))
 		return
 	case http.MethodDelete:
-		if err := os.Remove(githubTokenPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		githubCredentialMu.Lock()
+		err := os.Remove(githubTokenPath())
+		githubCredentialMu.Unlock()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.writeError(w, http.StatusInternalServerError, "could not remove the GitHub token")
 			return
 		}
 		s.audit.Record(r.Context(), "admin", "github_token.removed")
 		clearStoreCache()
-		writeJSON(w, http.StatusOK, map[string]any{"configured": false})
+		writeJSON(w, http.StatusOK, githubStatus(githubCredential{}))
 		return
 	}
 	var req struct {
@@ -268,10 +273,9 @@ func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 	if at, err := time.Parse("2006-01-02 15:04:05 MST", res.Header.Get("github-authentication-token-expiration")); err == nil {
 		c.ExpiresAt = at.UTC().Format(time.RFC3339)
 	}
-	data, err := json.Marshal(c)
-	if err == nil {
-		err = writePrivateFile(githubTokenPath(), data)
-	}
+	githubCredentialMu.Lock()
+	err = saveGitHubCredential(c)
+	githubCredentialMu.Unlock()
 	if err != nil {
 		s.logger.Error("could not save GitHub token", "error", err)
 		s.writeError(w, http.StatusInternalServerError, "could not save the GitHub token")
@@ -279,5 +283,5 @@ func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.Record(r.Context(), "admin", "github_token.saved", audit.WithData(map[string]any{"login": c.Login}))
 	clearStoreCache()
-	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "login": c.Login, "expires_at": c.ExpiresAt})
+	writeJSON(w, http.StatusOK, githubStatus(c))
 }
