@@ -79,7 +79,8 @@ impl AnisetteData {
             "loc": "en_US",
             "pbe": "false",
             "prkgen": "true",
-            "svct": "iCloud"
+            "svct": "iCloud",
+            "capp": "Xcode"
         });
 
         for (key, value) in headers {
@@ -99,7 +100,25 @@ impl AnisetteData {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(device_id: &str) -> Self {
+        AnisetteData {
+            machine_id: "machine-id".to_string(),
+            one_time_password: "otp".to_string(),
+            routing_info: "17106176".to_string(),
+            _device_description: "<test>".to_string(),
+            device_unique_identifier: device_id.to_string(),
+            _local_user_id: "local-user".to_string(),
+            generated_at: SystemTime::now(),
+        }
+    }
 }
+
+/// How many anisette identities one interactive sign-in may try when Apple
+/// refuses the current one (-29004). Each new identity takes a few seconds and
+/// may require a verification code, so unattended jobs stay at one attempt.
+pub const MAX_IDENTITIES: usize = 20;
 
 #[derive(Debug, Clone)]
 pub enum AnisetteDataResponse {
@@ -120,6 +139,13 @@ pub trait AnisetteProvider {
     async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report>;
 
     async fn provision(&mut self, gs: &Arc<GrandSlam>, force_recheck: bool) -> Result<(), Report>;
+
+    /// Apple has refused the identity in use itself (GrandSlam -29004): stop
+    /// using it so the next provisioning picks or makes another. Returns
+    /// whether there was an identity to refuse.
+    fn refuse_identity(&mut self) -> bool {
+        false
+    }
 
     fn reset_anisette_state(&self) -> Result<bool, Report>;
 }
@@ -200,6 +226,12 @@ impl AnisetteDataGenerator {
         let arc_data = Arc::new(data);
         self.data = Some(arc_data.clone());
         Ok(arc_data)
+    }
+
+    /// Discard the cached data and refuse the identity it came from.
+    pub async fn refuse_identity(&mut self) -> bool {
+        self.data = None;
+        self.provider.write().await.refuse_identity()
     }
 
     pub fn get_provider(&self) -> Arc<RwLock<dyn AnisetteProvider + Send + Sync>> {

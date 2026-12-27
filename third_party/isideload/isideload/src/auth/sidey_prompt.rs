@@ -25,12 +25,26 @@ pub async fn sign_in(
     AppleAccount::builder(apple_id)
         .anisette_provider(provider)
         .err_429_retries(None)
+        .identity_attempts(identity_attempts_from_env())
         .login(password, |params: TwoFactorCallbackParams| async move {
             Ok(tokio::task::spawn_blocking(move || request_code(&params))
                 .await
                 .unwrap_or(TwoFactorCallbackResponse::Abort))
         })
         .await
+}
+
+/// Unattended tools keep one identity attempt; the interactive App ID job sets
+/// `SIDEY_ANISETTE_IDENTITY_ATTEMPTS=20` because a person can answer the code
+/// Apple asks for a new identity.
+fn identity_attempts_from_env() -> usize {
+    parse_identity_attempts(std::env::var("SIDEY_ANISETTE_IDENTITY_ATTEMPTS").ok().as_deref())
+}
+
+fn parse_identity_attempts(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, crate::anisette::MAX_IDENTITIES)
 }
 
 pub fn request_code(params: &TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
@@ -159,6 +173,19 @@ mod tests {
         assert_eq!(
             classify_message("Not enough available app IDs. 1 is required"),
             "provisioning"
+        );
+    }
+
+    #[test]
+    fn identity_attempts_are_one_unless_asked() {
+        assert_eq!(parse_identity_attempts(None), 1);
+        assert_eq!(parse_identity_attempts(Some("")), 1);
+        assert_eq!(parse_identity_attempts(Some("bogus")), 1);
+        assert_eq!(parse_identity_attempts(Some("0")), 1);
+        assert_eq!(parse_identity_attempts(Some("20")), 20);
+        assert_eq!(
+            parse_identity_attempts(Some("100")),
+            crate::anisette::MAX_IDENTITIES
         );
     }
 }

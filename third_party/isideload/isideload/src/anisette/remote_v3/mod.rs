@@ -32,6 +32,7 @@ pub const ANISETTE_STATE_KEY: &str = "ani_state"; // TODO: Incorporate hash of c
 
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
+    active_state_key: Option<String>,
     url: String,
     storage: Box<dyn SideloadingStorage>,
     serial_number: String,
@@ -54,6 +55,7 @@ impl RemoteV3AnisetteProvider {
     ) -> Result<Self, Report> {
         Ok(Self {
             state: None,
+            active_state_key: None,
             url: url.to_string(),
             storage,
             serial_number,
@@ -156,6 +158,23 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
         self.get_client_info().await?;
         self.get_state(gs, force_reset).await?;
         Ok(())
+    }
+
+    fn refuse_identity(&mut self) -> bool {
+        self.state = None;
+        let Some(key) = self.active_state_key.take() else {
+            return false;
+        };
+        match self.storage.delete(&key) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Couldn't delete the refused anisette identity {key}: {e}");
+                // Never load the refused identity again; provision a new one
+                // in its place on the next attempt.
+                self.state = Some(AnisetteState::new());
+                true
+            }
+        }
     }
 
     fn reset_anisette_state(&self) -> Result<bool, Report> {
@@ -266,6 +285,7 @@ impl RemoteV3AnisetteProvider {
         force_reset: bool,
     ) -> Result<&mut AnisetteState, Report> {
         let state_key = self.state_key().await?;
+        self.active_state_key = Some(state_key.clone());
         if force_reset {
             warn!("Resetting anisette state");
             self.state = Some(AnisetteState::new());
@@ -495,4 +515,77 @@ enum AnisetteHeaders {
         #[serde(rename = "X-Apple-I-MD-RINFO")]
         routing_info: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::storage::InMemoryStorage;
+
+    fn test_provider(storage: Box<dyn SideloadingStorage>) -> RemoteV3AnisetteProvider {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut provider =
+            RemoteV3AnisetteProvider::new("https://ani.example", storage, "2".into()).unwrap();
+        provider.client_info_override = Some(AnisetteClientInfo {
+            client_info: "<test>".into(),
+            user_agent: "test".into(),
+        });
+        provider.state = Some(AnisetteState {
+            keychain_identifier: [1; 16],
+            adi_pb: Some(vec![1, 2, 3]),
+        });
+        provider
+    }
+
+    #[tokio::test]
+    async fn refusing_an_identity_forgets_its_scoped_state() {
+        let mut provider = test_provider(Box::new(InMemoryStorage::new()));
+        let gs = Arc::new(GrandSlam::for_tests(
+            provider.client_info_override.clone().unwrap(),
+            "http://127.0.0.1:1/gsService",
+        ));
+        let key = provider.state_key().await.unwrap();
+        provider.get_state(&gs, false).await.unwrap();
+        assert_eq!(provider.active_state_key.as_deref(), Some(key.as_str()));
+        assert!(provider.storage.retrieve_data(&key).unwrap().is_some());
+
+        assert!(provider.refuse_identity());
+        assert!(provider.state.is_none());
+        assert!(provider.active_state_key.is_none());
+        assert!(provider.storage.retrieve_data(&key).unwrap().is_none());
+        assert!(!provider.refuse_identity());
+    }
+
+    struct FailingDelete(InMemoryStorage);
+
+    impl SideloadingStorage for FailingDelete {
+        fn store(&self, key: &str, value: &str) -> Result<(), Report> {
+            self.0.store(key, value)
+        }
+        fn retrieve(&self, key: &str) -> Result<Option<String>, Report> {
+            self.0.retrieve(key)
+        }
+        fn delete(&self, _key: &str) -> Result<bool, Report> {
+            Err(report!("delete failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_still_prevents_reusing_the_refused_identity() {
+        let mut provider = test_provider(Box::new(FailingDelete(InMemoryStorage::new())));
+        let gs = Arc::new(GrandSlam::for_tests(
+            provider.client_info_override.clone().unwrap(),
+            "http://127.0.0.1:1/gsService",
+        ));
+        provider.get_state(&gs, false).await.unwrap();
+
+        assert!(provider.refuse_identity());
+        assert!(provider.active_state_key.is_none());
+        assert!(
+            provider
+                .state
+                .as_ref()
+                .is_some_and(|state| !state.is_provisioned())
+        );
+    }
 }

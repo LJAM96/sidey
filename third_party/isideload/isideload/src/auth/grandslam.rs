@@ -46,6 +46,20 @@ impl GrandSlam {
         })
     }
 
+    /// A client whose GsService2 is at `gs_service`, for tests against a local
+    /// server.
+    #[cfg(test)]
+    pub(crate) fn for_tests(client_info: AnisetteClientInfo, gs_service: &str) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut url_bag = Dictionary::new();
+        url_bag.insert("gsService".into(), gs_service.into());
+        Self {
+            client: Self::build_reqwest_client(false, None).unwrap(),
+            client_info,
+            url_bag,
+        }
+    }
+
     /// Fetch the URL bag from GrandSlam and cache it
     pub async fn fetch_url_bag(
         client: &reqwest_middleware::ClientWithMiddleware,
@@ -217,6 +231,11 @@ impl GrandSlam {
             "User-Agent",
             HeaderValue::from_str(&client_info.user_agent)?,
         );
+        headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
+        headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static("com.apple.dt.Xcode"),
+        );
         headers.insert(
             "X-Xcode-Version",
             HeaderValue::from_static("27.0 (27A5218g)"),
@@ -225,6 +244,7 @@ impl GrandSlam {
             "X-Apple-App-Info",
             HeaderValue::from_static("com.apple.gs.xcode.auth"),
         );
+        headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_str("C02000000000")?);
         headers.insert(
             reqwest::header::CONNECTION,
             HeaderValue::from_static("close"),

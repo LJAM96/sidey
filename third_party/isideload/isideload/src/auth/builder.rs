@@ -15,6 +15,7 @@ pub struct AppleAccountBuilder {
     anisette_generator: Option<AnisetteDataGenerator>,
     proxy_url: Option<String>,
     err_429_retries: Option<u32>,
+    identity_attempts: usize,
 }
 
 impl AppleAccountBuilder {
@@ -29,6 +30,7 @@ impl AppleAccountBuilder {
             anisette_generator: None,
             proxy_url: None,
             err_429_retries: Some(10),
+            identity_attempts: 1,
         }
     }
 
@@ -75,6 +77,14 @@ impl AppleAccountBuilder {
         self
     }
 
+    /// Sets how many anisette identities a sign-in may try when Apple refuses
+    /// one (-29004). Defaults to one: replacing an identity needs a new
+    /// verification code, so only interactive flows should raise it.
+    pub fn identity_attempts(mut self, attempts: usize) -> Self {
+        self.identity_attempts = attempts.clamp(1, crate::anisette::MAX_IDENTITIES);
+        self
+    }
+
     /// Build the AppleAccount without logging in
     ///
     /// # Errors
@@ -95,6 +105,7 @@ impl AppleAccountBuilder {
             debug,
             self.proxy_url,
             self.err_429_retries,
+            self.identity_attempts,
         )
         .await
     }

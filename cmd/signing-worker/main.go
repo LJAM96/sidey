@@ -867,6 +867,9 @@ func runAppIDs(cfg config, appleID, applePassword string, action string, appIDs 
 		"ANISETTE_URL="+cfg.anisetteURL,
 		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
 		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
+		// Interactive job: a person can answer the code Apple asks for a new
+		// identity when Apple refuses the current one (-29004).
+		"SIDEY_ANISETTE_IDENTITY_ATTEMPTS=20",
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -921,6 +924,9 @@ func runP12export(cfg config, appleID, applePassword, machineName, outputP12 str
 		"MACHINE_NAME="+machineName,
 		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
 		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
+		// Unattended job: never churn identities, since a new one needs a
+		// verification code nobody is there to enter.
+		"SIDEY_ANISETTE_IDENTITY_ATTEMPTS=1",
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1029,6 +1035,9 @@ func runSignonly(cfg config, workDir, sourceIPA, signedIPA, machineName, deviceU
 		"DEVICE_TYPE="+deviceType,
 		"SIDEY_SIGNING_PROMPT_DIR="+cfg.promptDir,
 		"SIDEY_ANISETTE_CLIENT_PROFILE="+cfg.clientProfile,
+		// Unattended job: never churn identities, since a new one needs a
+		// verification code nobody is there to enter.
+		"SIDEY_ANISETTE_IDENTITY_ATTEMPTS=1",
 	)
 	if sourceURL != "" {
 		cmd.Env = append(cmd.Env, "SIDEY_SOURCE_URL="+sourceURL)
